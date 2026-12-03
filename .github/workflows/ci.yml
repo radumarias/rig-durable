@@ -29,6 +29,8 @@ jobs:
       # `sqlite` is native only and `opfs` is wasm32 only, so each target lists its
       # features instead of using `--all-features`.
       - run: cargo clippy --all-targets --features conformance,sqlite -- -D warnings
+      # `mcp` is native only, like `sqlite`.
+      - run: cargo clippy --all-targets --features conformance,sqlite,mcp -- -D warnings
       - run: cargo clippy --all-targets --features conformance --target wasm32-unknown-unknown -- -D warnings
       - run: cargo clippy --all-targets --features conformance,opfs --target wasm32-unknown-unknown -- -D warnings
 
@@ -52,7 +54,18 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps
-      - run: cargo doc --no-deps --features conformance,sqlite
+      - run: cargo doc --no-deps --features conformance,sqlite,mcp
+
+  # MCP tools through `rig-rmcp`, native only: a run whose tools are an in-process MCP
+  # server's, killed at every append and resumed, calls no tool twice.
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --features mcp
+      - run: cargo test --features conformance,sqlite,mcp
 
   wasm:
     runs-on: ubuntu-latest
@@ -74,7 +87,7 @@ jobs:
           toolchain: "1.97.1"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +1.97.1 build --features conformance,sqlite
+      - run: cargo +1.97.1 build --features conformance,sqlite,mcp
       - run: cargo +1.97.1 build --target wasm32-unknown-unknown --features conformance,opfs
 
   # The OPFS backend in headless Chromium: the conformance suite in a dedicated worker,

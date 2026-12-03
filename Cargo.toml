@@ -29,10 +29,14 @@ sqlite = ["dep:rusqlite"]
 # A browser SQLite `Storage`, `rig_durable::OpfsStorage`, in OPFS through `sqlite-wasm-rs`.
 # `wasm32-unknown-unknown` only: enabling it on another target is a compile error.
 opfs = ["dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs", "dep:futures-util"]
+# MCP tools through `rig-rmcp`, in `rig_durable::mcp`: recorded and replayed like any
+# other tool, with their servers' read-only and idempotent hints not trusted by default.
+# Native targets only: enabling it on `wasm32` is a compile error.
+mcp = ["dep:rig-rmcp"]
 
 [package.metadata.docs.rs]
 # Not `all-features`: docs.rs builds for a native target, where `opfs` is an error.
-features = ["conformance", "sqlite"]
+features = ["conformance", "sqlite", "mcp"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
@@ -52,6 +56,9 @@ uuid = { version = "1.29.3", features = ["v4"] }
 # `bundled` builds SQLite from source, so that CI and users need no system SQLite. The
 # default `ffi-sqlite-wasm-rs` feature is for the OPFS backend, not this one.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
+# Pinned to the Rig release this crate pins: `rig-rmcp` 0.47.2 needs `rig-core` 0.47.2
+# and `rmcp` 3.9 or later. It does not build for wasm32.
+rig-rmcp = { version = "=0.47.2", optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # The browser backend: `rusqlite` on SQLite compiled to Wasm by `sqlite-wasm-rs`, with the
@@ -72,6 +79,8 @@ rig-agent = { version = "=0.47.2", default-features = false, features = ["test-u
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3.27.0"
+# The MCP tests: an in-process MCP server over an in-memory duplex, on Tokio.
+tokio = { version = "1.54.1", features = ["io-util", "macros", "rt"] }
 
 [[example]]
 name = "resume"

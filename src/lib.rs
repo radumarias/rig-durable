@@ -74,11 +74,12 @@
 //! | `sqlite` | native only | `SqliteStorage`: a SQLite file, with a bundled SQLite |
 //! | `opfs` | `wasm32-unknown-unknown` only | `OpfsStorage`: a SQLite file in the browser's Origin Private File System, in a dedicated Web Worker |
 //! | `conformance` | all | the `conformance` module: the suite that every [`Storage`] backend must pass |
+//! | `mcp` | native only | the `mcp` module: MCP tools through `rig-rmcp`, recorded and replayed like any other tool, their servers' hints not trusted by default |
 //!
-//! `sqlite` and `opfs` are a compile error on the other target, so list the features
-//! instead of using `--all-features`. `OpfsStorage`'s docs are not on docs.rs, which
-//! builds for a native target; `cargo doc --target wasm32-unknown-unknown --features
-//! opfs` builds them.
+//! `sqlite` and `mcp` are a compile error on `wasm32`, and `opfs` on other targets, so
+//! list the features instead of using `--all-features`. `OpfsStorage`'s docs are not on
+//! docs.rs, which builds for a native target; `cargo doc --target wasm32-unknown-unknown
+//! --features opfs` builds them.
 //!
 //! # Starting, resuming and stopping
 //!
@@ -101,7 +102,8 @@
 //! - Every event records its log format ([`LOG_FORMAT`]). A build reads the logs of
 //!   older builds; an older build refuses a newer log and leaves it untouched
 //!   ([`RunError::LogTooNew`]).
-//! - The form of an [`IdempotencyKey`] and the context keys tools read are stable.
+//! - The form of an [`IdempotencyKey`], the context keys tools read and, with `mcp`, the
+//!   MCP `_meta` keys are stable.
 //! - A conformance case is added or tightened only in a minor release.
 //! - The minimum supported Rust version, 1.97.1, is raised only in a minor release.
 
@@ -116,6 +118,9 @@ mod driver;
 mod error;
 mod event;
 mod id;
+#[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
+pub mod mcp;
 mod memory;
 #[cfg(all(feature = "opfs", target_arch = "wasm32", target_os = "unknown"))]
 mod opfs;
@@ -131,6 +136,12 @@ mod storage;
 compile_error!(
     "the `sqlite` feature is the native backend and does not build for wasm32; \
      do not use `--all-features` there, list the features instead"
+);
+
+#[cfg(all(feature = "mcp", target_arch = "wasm32"))]
+compile_error!(
+    "the `mcp` feature (MCP tools through `rig-rmcp`) is native only and does not build \
+     for wasm32; do not use `--all-features` there, list the features instead"
 );
 
 #[cfg(all(

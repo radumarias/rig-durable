@@ -7,6 +7,20 @@ break. See "Versions and stability" in the README for what is promised across ve
 
 ## [Unreleased]
 
+### Added
+
+- The `mcp` feature, native targets only: MCP tools through `rig-rmcp` (pinned
+  `=0.47.2`, re-exported as `rig_durable::mcp::rig_rmcp`), recorded and replayed like any
+  other tool call. `mcp::tool` registers one MCP tool and `mcp::ToolSink` wraps the
+  agent's `ToolServerHandle` for `rig-rmcp`'s `McpClientHandler`. An MCP server's
+  `readOnlyHint` and `idempotentHint` are not trusted by default (`Hints::Untrusted`), so
+  a cut-off MCP call is answered "interrupted" and never sent again; `Hints::Trusted` or
+  `RunOptions::with_tool_replay` opt in. Every MCP request carries the call's
+  idempotency key and fencing token in `_meta`, under `mcp::IDEMPOTENCY_KEY_META`
+  (`rig-durable/idempotency-key`) and `mcp::FENCING_TOKEN_META`
+  (`rig-durable/fencing-token`). Enabling `mcp` on `wasm32` is a compile error. Design
+  note, section 29.
+
 ## [0.1.0] - 2026-12-03
 
 The first release.
