@@ -1,5 +1,9 @@
 //! A native SQLite [`Storage`], on `rusqlite` with a bundled SQLite (design note,
-//! sections 11, 12, 14 and 22). Enabled by the `sqlite` feature; not built for `wasm32`.
+//! sections 11, 12, 14 and 22). Enabled by the `sqlite` feature.
+//!
+//! The browser backend, [`OpfsStorage`](crate::OpfsStorage) with the `browser` feature,
+//! runs this same code on `wasm32`, with `rusqlite` on `sqlite-wasm-rs`, and only opens
+//! its connection differently (section 23).
 //!
 //! The log is a file that survives the process. Opening it sets `journal_mode = WAL` and
 //! `synchronous = FULL`, so that `append` returns `Ok` only once its events are on disk,
@@ -22,6 +26,7 @@
 //! # std::fs::remove_dir_all(&dir).unwrap();
 //! ```
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -34,7 +39,7 @@ use crate::id::{RunId, Seq};
 use crate::memory::{AppendFault, InjectedFault};
 use crate::storage::{Acquired, Fence, Lease, NewEvent, Storage, StorageError, StoredEvent};
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
 /// The schema version this build writes, kept in `PRAGMA user_version`. 0 is a database
@@ -86,8 +91,8 @@ enum SqliteError {
     Sqlite(#[from] rusqlite::Error),
     #[error("the database has schema version {found}, this build supports up to {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
-    #[error("the database would not switch to journal mode wal and uses `{0}`")]
-    NoWal(String),
+    #[error("the database would not switch to journal mode {wanted} and uses `{got}`")]
+    JournalMode { wanted: &'static str, got: String },
     #[error("{what} {value} does not fit in an SQLite integer")]
     OutOfRange { what: &'static str, value: u64 },
     #[error("the database holds an invalid {0}")]
@@ -125,23 +130,31 @@ impl SqliteStorage {
     /// not use the WAL (some network file systems cannot), since the durability promise
     /// is made for it. Creates or migrates the tables as `PRAGMA user_version` says, in
     /// one transaction, and refuses a database written by a newer version of this crate.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::init(Connection::open(path)?, true)
+        Self::init(Connection::open(path)?, Some("wal"))
     }
 
     /// A new database in memory, gone when the last clone is dropped. For tests; it has
     /// no WAL and no file.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::init(Connection::open_in_memory()?, false)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(mut conn: Connection, file: bool) -> Result<Self, StorageError> {
+    /// Sets up `conn`: the busy timeout, `journal` as the journal mode unless it is
+    /// `None` (a database in memory), `synchronous = FULL`, and the tables. Refuses a
+    /// database that will not switch to `journal`.
+    pub(crate) fn init(
+        mut conn: Connection,
+        journal: Option<&'static str>,
+    ) -> Result<Self, StorageError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        if file {
-            let mode: String =
-                conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-            if !mode.eq_ignore_ascii_case("wal") {
-                return Err(SqliteError::NoWal(mode).into());
+        if let Some(wanted) = journal {
+            let got: String =
+                conn.pragma_update_and_check(None, "journal_mode", wanted, |row| row.get(0))?;
+            if !got.eq_ignore_ascii_case(wanted) {
+                return Err(SqliteError::JournalMode { wanted, got }.into());
             }
         }
         // Per connection: not kept in the file.
