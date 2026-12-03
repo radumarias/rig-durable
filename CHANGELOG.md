@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to this crate are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
+[Semantic Versioning](https://semver.org/) with the 0.x rule that a minor release may
+break. See "Versions and stability" in the README for what is promised across versions.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-03
+
+The first release.
+
+### Added
+
+- `DurableAgent`, which wraps a Rig agent and drives its runs through Rig's `AgentRun`
+  state machine. Every prompt, model call and tool call is appended to the run's event
+  log before it takes effect, and each outcome before it is used. `start`, `stream`,
+  `resume`, `resume_stream`, `suspend`, `abandon`, `delete` and `open_runs`. Starting a
+  run with an id and input that were started before finds the run instead of starting
+  another.
+- Replay of a run from its log after a crash: recorded steps are not run again, a model
+  call that was cut off is sent again with its recorded request, and a tool call that was
+  cut off is not run again unless the tool is annotated read-only or idempotent; the model
+  is told that it was interrupted. `RunOptions` holds the retry policy, the restart limit
+  and the replay class of each tool.
+- Leases with fencing, so that two workers do not drive one run. A worker renews its
+  run's lease while it drives the run; a second worker takes the run over only once the
+  lease has lapsed, and a worker that lost its lease stops with `RunError::LeaseLost`.
+  Each take of a run has a higher epoch.
+- `IdempotencyKey`, `{run}/{start}/{turn}/{index}`, and `FencingToken`
+  (`{run, start, epoch}`) in every tool call's `ToolContext`. The key is the same on every
+  attempt, to pass to a service that deduplicates; the token is higher in each later take
+  of the run, to pass to a service that refuses a late effect of an older take.
+- The `Storage` trait for the log, with `MemoryStorage` (always available), `SqliteStorage`
+  (feature `sqlite`, native targets, bundled SQLite, WAL with `synchronous = FULL`) and
+  `OpfsStorage` (feature `opfs`, `wasm32-unknown-unknown`, in a dedicated Web Worker, on
+  the browser's Origin Private File System with a rollback journal).
+- The `conformance` feature: the suite that every `Storage` backend must pass, in
+  `rig_durable::conformance`, with fault injection through `AppendFaults`.
+- The events of the log (`Event` and its structs), log format 1 (`LOG_FORMAT`), and a
+  check that an older build refuses, untouched, a log written by a newer one
+  (`RunError::LogTooNew`).
+- `Clock` and `SystemClock`; `RunId`, `Seq` and `RunIdError`; `RunError`, `BuildError`,
+  `StorageError` and `DecodeError`.
+- `rig_core` and `rig_agent` are re-exported, as the Rig crates this build pins.
+- Two examples that run offline on a scripted model: `resume` (native, SQLite) and
+  `examples/browser` (`OpfsStorage` in headless Chromium).
+- The design note in `docs/design.md` and the API review in `docs/api-review-0.1.md`.
+
+### Notes
+
+- Rig is pinned exactly: `rig-core` and `rig-agent` `=0.47.2`. A project that needs
+  another Rig version fails to resolve. Upgrading Rig is a new minor release of this crate,
+  and its changelog will say whether unfinished runs carry over.
+- The minimum supported Rust version is 1.97.1. It is raised only in a minor release.
+- `sqlite` and `opfs` are a compile error on the other target, so list features instead of
+  using `--all-features`.
+- Agents with hooks or dynamic context are refused, and conversation memory is ignored.
+  Parallel tool calls, log compaction and MCP tools are not in this release.
+
+[Unreleased]: https://github.com/radumarias/rig-durable/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/radumarias/rig-durable/releases/tag/v0.1.0

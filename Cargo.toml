@@ -1,6 +1,6 @@
 [package]
 name = "rig-durable"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 description = "Durable, crash-and-resume runs for Rig agents, on an append-only event log, with SQLite backends for native targets and the browser"
@@ -15,6 +15,7 @@ include = [
     "examples/common/**",
     "Cargo.toml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
 ]
