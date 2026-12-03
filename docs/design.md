@@ -2715,7 +2715,8 @@ parks again without running the tool; the kill tests at the new boundaries pass;
 0.1.0 fixture logs, open and finished, still resume".
 
 later.md section 5 is the design, reviewed twice by the advisor. This section is the
-plan of the code: it fixes what later.md left open. The format 1 fixtures exist (30.7);
+plan of the code: it fixes what later.md left open. The advisor's review of the plan is
+applied; 31.14 lists each point and what was done. The format 1 fixtures exist (30.7);
 D-15 took format 2, so this row takes format 3 (later.md section 7).
 
 ### 31.1 The API
@@ -2764,6 +2765,9 @@ pub struct DurableOptions { /* .. */
     /// A wait between polls longer than this parks the run (31.6). Default 60_000.
     /// Not recorded: the host's policy, like `suspend_grace_ms`.
     pub park_after_ms: u64,
+    /// Restarts in a row while a submitted call is pending that end the run as
+    /// `RestartLimit` (31.8). Default 100. Not recorded.
+    pub pending_restart_limit: u32,
 }
 
 pub enum Progress { /* .. */
@@ -2837,12 +2841,15 @@ through the handler table with its key and token, so a layer's refusal is answer
 |---|---|---|
 | nothing | `ToolCallFinished { Returned(result) }` | as now |
 | `Submitted`, a poller registered for the name | `ToolCallSubmitted` | the poll loop (31.4); the returned result is ignored |
-| `Submitted`, no poller | `ToolCallFinished { Returned(failed) }`, "no poller is registered for `name`" | the model sees it; the work cannot be read or cancelled |
-| a value under the key that does not decode | `ToolCallFinished { Returned(failed) }`, "the submitted handle does not decode" | as above |
-| `Submitted` whose event cannot be recorded (the handle does not round-trip) | `ToolCallFinished { Returned(failed) }`, "the handle cannot be recorded", in place of it | then `cancel` with the handle in memory, after that commit |
+| `Submitted`, no poller | `ToolCallFinished { Returned(failed) }`: "`name` started its work, but no poller is registered for `name`, so the run cannot wait for it. It may still take effect. Check before trying again." | the model sees it; the work cannot be read or cancelled |
+| a value under the key that does not decode | `ToolCallFinished { Returned(failed) }`, the same wording: "its handle does not decode" | as above |
+| `Submitted` with a failed result, or the tool's `Err` | `ToolCallFinished { Returned(failed) }`, the tool's own result | then `cancel`, after that commit: the work is not waited for |
+| `Submitted` whose event cannot be recorded (the handle does not round-trip) | `ToolCallFinished { Returned(failed) }`, the same wording: "its handle cannot be recorded", in place of it | then `cancel` with the handle in memory, after that commit |
 
-The last three keep the run going, as any failed tool result does: a long tool that is
-misconfigured is the tool's failure, not the run's.
+These keep the run going, as any failed tool result does: a long tool that is
+misconfigured is the tool's failure, not the run's. Each says that the work was
+started, so the model does not read it as "nothing happened". The work is polled only
+for a result that is not failed.
 
 `ToolCallSubmitted` is committed alone, after the tool returned. A suspend raised while
 the tool ran gives it the grace of section 14, as now; if it submits within the grace,
@@ -2854,7 +2861,9 @@ returns `Suspended`, without a poll.
 The same code runs live, right after `ToolCallSubmitted`, and on resume, for a call
 whose last attempt has a handle and no close. Each turn of the loop:
 
-1. If `clock.now_ms() >= deadline_ms`: close the call (31.5), then `cancel`.
+1. If `clock.now_ms() >= deadline_ms`: close the call (31.5), then `cancel`. The
+   answer is "`name` did not finish before its deadline and the run stopped waiting.
+   It may still take effect. Check before trying again."
 2. Poll, through `Watch::run` without grace: a suspend drops the poll, commits
    `RunSuspended` and returns `Suspended`. The poll's context is the host's inbound
    context with the call's `IdempotencyKey` and a `FencingToken` of this take's epoch,
@@ -2875,17 +2884,24 @@ On resume the tool step reads the call's attempts as now. An attempt that is ope
 has a `ToolCallSubmitted` is polled, `Unsafe` or `Safe` (later.md section 9, decision
 4). One without a handle is closed as in section 7: `Unsafe` is "interrupted", `Safe`
 runs again with the same key. If no poller is registered for the name now, the call is
-answered `ToolCallInterrupted { Some(unavailable) }` with the section 7 wording, and no
-`cancel` is possible. A dry replay for a fork stops at a submitted open call as at any
-open one: `ForkPoint` (30.3).
+answered `ToolCallInterrupted { Some(unavailable) }`: "`name` started work that the app
+can no longer follow: no poller is registered for it now. It may still take effect.
+Check before trying again." No `cancel` is possible.
+
+**Forks.** A poll happens before any commit, so the commit guard of a dry replay (30.3)
+does not cover it. The submitted branch of the tool step sits after `not_dry()`: a dry
+replay for a fork stops at a submitted open call as at any open one, with `ForkPoint`,
+and polls nothing. A fork that copies a closed submitted call reads its
+`ToolCallFinished` and needs no poller. `fork`'s `dropped` lists a pending submitted
+call as `open`.
 
 ### 31.5 Closing a submitted call, and `cancel` after the commit
 
 | Who closes | Event | `cancel` |
 |---|---|---|
-| the deadline, live or on resume | `ToolCallInterrupted { Some(gave up) }`: "`name` did not finish before its deadline; the run stopped waiting for it" | after that append returned `Ok`; the run then goes on |
+| the deadline, live or on resume | `ToolCallInterrupted { Some(gave up) }`, with the wording of 31.4 | after that append returned `Ok`; the run then goes on |
 | `abandon` | the close of section 6, `ToolCallInterrupted { Some(interrupted) }`, with `RunFinished { Abandoned }`, one append | after that append returned `Ok`, before the lease is released |
-| the restart limit | the same, with `RunFinished { RestartLimit }` | the same |
+| the restart limit, or the pending restart limit (31.8) | the same, with `RunFinished { RestartLimit }` | the same |
 | `finish`, for any other end of the run while a handle is open | the same, with the run's `RunFinished` | the same |
 
 - The deadline is closed with `ToolCallInterrupted` and not `ToolCallFinished`: the
@@ -2899,15 +2915,19 @@ open one: `ForkPoint` (30.3).
 - `cancel`'s context is the poll's. In `abandon`, which takes no context, it is an
   empty `ToolContext` with the call's key and a token of the abandon's epoch. The docs
   of `LongPoll::cancel` say so: a poller that needs credentials holds them itself.
-- `cancel` is awaited inline. In a take it goes through `Watch::run` without grace, so
-  a suspend drops it. Its docs say it must return.
+- `cancel` is awaited inline, bounded on the clock by `suspend_grace_ms`, then left.
+  So a `cancel` that hangs cannot hold `abandon`, or the lease, for long. Its docs say
+  so.
 - **The close looks back past the handle.** `Log::close_open_intent` (for `finish`)
   and `open::close_open` (for `abandon` and the restart limit, from row heads) walk
   back from the end skipping `RunResumed`, `RunSuspended` and `ToolCallSubmitted`, to
   the open intent. Today they skip only `RunResumed`. Without this, `RunFinished` would
-  be written over an open call (later.md section 10, point 1). `close_open` also
-  returns the tool's name and the handle, read from the `tool_call_submitted` row's
-  head, for `cancel`.
+  be written over an open call (later.md section 10, point 1). The walk stops at the
+  first row that is none of these three. Past a `RunSuspended`, only an intent with a
+  handle is closed: a plain suspended run and a fresh fork (`.. ToolCallFinished,
+  RunSuspended`) close nothing. Unit tests hold both. `close_open` also returns the
+  tool's name and the handle, read from the `tool_call_submitted` row's head, for
+  `cancel`.
 
 ### 31.6 Parking
 
@@ -2952,14 +2972,22 @@ changes:
 - A `RunResumed` is not counted when the last event before it, other than `RunResumed`
   and `RunSuspended`, is `tool_call_submitted`: the open call has a committed handle.
 
-So while a handle is open the count is 0, however often the app is killed, taken over
-or parked. Once the call is closed by `ToolCallInterrupted` (deadline, missing poller),
-crashes count again from the `ToolCallSubmitted`. The bound on a poll that kills the
-app every time is the recorded deadline. A deadline far in the future is the tool's
-choice; the docs of `Submitted::deadline_ms` say so.
+So while a handle is open the restart count is 0, however often the app is killed,
+taken over or parked. Once the call is closed by `ToolCallInterrupted` (deadline,
+missing poller), crashes count again from the `ToolCallSubmitted`.
 
-The restart limit can then close a submitted call only with `restart_limit: 0`, which
-ends a run at any take; it is still handled, by 31.5.
+**The pending count.** The deadline alone does not bound a poll that crashes the app:
+an approval tool may submit with a deadline a week away, and a poller that panics at
+every poll would then kill the app at every start for a week. So a second count, also
+from the stored kinds: the `RunResumed` events since the last `tool_call_submitted`,
+while only `RunResumed` and `RunSuspended` follow it, not counting one that directly
+follows `RunSuspended`. At `DurableOptions::pending_restart_limit` (not recorded,
+default 100) the take ends the run as `RestartLimit` through 31.5's row: the close and
+`RunFinished` in one append, then `cancel`. A parked or suspended wait is never
+counted, so a week of parking is free.
+
+The restart limit itself can close a submitted call only with `restart_limit: 0`,
+which ends a run at any take; it is still handled, by 31.5.
 
 ### 31.9 A missing poller
 
@@ -2982,32 +3010,36 @@ before the handle was committed.
 
 ### 31.11 Tests, by clause of "Done when"
 
-The test world (`tests/common/world.rs`) gains long tools: with `World::long(..)`,
-`search_notes` and `append_to_note` submit their work to a server in the world, keyed
-by the call's idempotency key, and publish `Submitted` with the key as the handle. A
-second submit with the same key finds the same work. The poller answers `Pending` for
-the first `n` polls of a handle and then `Done` with the result the plain tool would
-give, so the unbroken long run's answer is the plain run's. The journal records each
-submit, poll and cancel with its process and key. The world's poller, `n`, the wait and
-the deadline are set per test.
+The test world (`tests/common/world.rs`) gains long tools: with `World::made_long(..)`,
+`search_notes` and `append_to_note` take their effect, then publish `Submitted` with
+the call's idempotency key as the handle, so a second submit under one key finds the
+same work on the world's server. The poller answers `Pending` for the first `n` polls
+of a handle and then `Done`; the unbroken long run answers as the plain one. The
+journal records each poll and cancel with its process, key and token, and the audit
+(`tests/common/duel.rs`) checks that no take polls or cancels after it learned it lost
+the lease, and that a cancel follows the commit of its call's close by the same epoch.
+The poller, `n`, the wait, the deadline and what the tool publishes are set per test.
 
 | Clause | Test |
 |---|---|
-| A long `Unsafe` call killed after its handle is committed is polled after resume and its result reaches the model, and its tool never runs twice | `tests/long.rs`, `an_unsafe_call_killed_after_its_handle_is_polled_after_resume`: `append_to_note` long and `Unsafe`, killed by a fault after the `ToolCallSubmitted` append and by a drop at each poll of the loop; resumed, it polls the same handle, the answer is the unbroken one (not "I could not confirm"), and the journal has one submit |
-| A `Safe` call killed before its handle runs again with the same key | `a_safe_call_killed_before_its_handle_runs_again_with_its_key`: `search_notes` long and `Safe`, killed after its effect, before `ToolCallSubmitted` commits (a drop after the tool, and a `BeforeCommit` fault on that append): attempt 2 submits under the same key, the server finds the same work, and it is polled to the answer. The `Unsafe` twin is answered "interrupted" |
-| More kills than `restart_limit` while pending do not end the run | `kills_while_pending_are_not_restarts`: `restart_limit: 2`, the run dropped during the poll loop five times in a row, each by a new process; it ends with its answer, not `RestartLimit`. A unit test of the count (31.8) |
-| A takeover while polling does not run the tool again | `tests/takeover.rs`, `a_worker_frozen_while_polling_is_taken_over`: in the tick world, A frozen in a poll and, in a second case, in the wait between polls; B takes over once the lease lapsed and polls to the answer; A thawed stops with `LeaseLost`. One submit, by A; the audit passes; A never cancels. A third case: A frozen past the deadline, thawed after B took over: A's close is fenced and A does not cancel |
-| Abandon and the deadline close a submitted call | `abandon_closes_a_submitted_call_and_then_cancels`: a parked run abandoned: the close and `RunFinished { Abandoned }` in one append, then one `cancel`, after the append in the journal; a fault before the commit cancels nothing. `the_deadline_closes_a_submitted_call_and_then_cancels`: a poller that never ends, live and on resume after the deadline: "did not finish before its deadline", then `cancel`, and the model answers. Also `finish` with a handle open (31.5), and the restart limit at `restart_limit: 0` |
-| A refusing layer stops the tool | `a_refusing_layer_stops_a_long_tool`: the long tool's handler wrapped with `ErasedHandler::layered` and an `Intercept` whose `before` denies: the model sees the refusal, the server has no submit, no `ToolCallSubmitted` is written, and nothing is polled |
-| A parked run resumed early parks again without running the tool | `a_parked_run_resumed_early_parks_again`: a wait above `park_after_ms`: `start` returns `Parked`, the log ends with `RunSuspended` and the lease is free; `resume` before the work is done polls once and returns `Parked` again, with `RunResumed` and `RunSuspended` added and no submit; once the work is done, `resume` gives the answer |
-| The kill tests at the new boundaries pass | `tests/kill.rs` on the long world, unary and streamed, with section 25's oracle and one-submit check: a crash at each append with both faults; a drop after each poll; a suspend after each poll (with `restart_limit: 1`, so a counted resume fails). These cut after the tool returned and before its handle commits, after the handle, during a poll, in a wait, between `Done` and its commit, and in the append of a park. A schedule with parking: every take that parks is resumed until the run ends |
-| The 0.1.0 fixture logs, open and finished, still resume | `tests/fixtures.rs`, unchanged, and the format 2 logs (31.2) |
+| A long `Unsafe` call killed after its handle is committed is polled after resume and its result reaches the model, and its tool never runs twice | `tests/long.rs`, `an_unsafe_call_killed_after_its_handle_is_polled_after_resume`: crashes at and after the append of `append_to_note`'s handle, and a drop at each poll; every run cut after the handle answers as the unbroken run (not "I could not confirm"), with one submit and one run of the tool |
+| A `Safe` call killed before its handle runs again with the same key | `a_safe_call_killed_before_its_handle_runs_again_with_its_key`: a `BeforeCommit` fault at `search_notes`'s handle; attempt 2 runs under the same key and submits the same handle. The `Unsafe` twin is answered "interrupted" and submits nothing |
+| More kills than `restart_limit` while pending do not end the run | `kills_while_pending_are_not_restarts`: `restart_limit: 2`, six takes in a row dropped after a poll, each by a new process; the run ends with its answer and counts no restart. `the_pending_restart_limit_ends_a_poll_that_drops_the_take_every_time`: at `pending_restart_limit: 3`, the third resume ends the run as `RestartLimit`, closes the call and cancels it once. Unit tests of both counts |
+| A takeover while polling does not run the tool again | `tests/takeover.rs`, `a_worker_frozen_while_polling_is_taken_over`: A frozen in a poll or in a wait; B takes over and polls the same handle to the answer; A thawed stops with `LeaseLost`; each tool ran once, the audit passes, nobody cancels. `a_worker_frozen_past_the_deadline_does_not_cancel`: B gives the calls up and cancels them; A's close is fenced and A cancels nothing |
+| Abandon and the deadline close a submitted call | `abandon_closes_a_submitted_call_and_then_cancels`: a parked run abandoned: the close and `RunFinished { Abandoned }` in one append, then one `cancel`; a fault at that append, either way, cancels nothing, and a retried abandon cancels only if the close was not committed. `the_deadline_closes_a_submitted_call_and_then_cancels`: live, and on resume of a parked run after the deadline; the model answers. `the_restart_limit_at_zero_closes_a_submitted_call` |
+| A refusing layer stops the tool | `a_denying_layer_stops_the_tool` and `a_proceeding_layer_passes_the_published_context_on` on a handler-table entry, then `a_refusing_layer_stops_a_long_tool` (no run, no submit, no poll; the run goes on) and `a_proceeding_layer_lets_a_long_tool_submit` (`ToolCallSubmitted` and the polled answer) on a durable run. The layer is put on through Rig's public API: `RegisteredTool::handler`, `ErasedHandler::layered`, `Handlers::register_erased` |
+| A parked run resumed early parks again without running the tool | `a_parked_run_resumed_early_parks_again`: each take returns `Parked`, the log ends with `RunSuspended`, the lease is free; an early take adds `RunResumed`, one poll and `RunSuspended`, and runs no tool; a stream ends with `Progress::Polled` then `RunSuspended` committed; the run ends with its answer and counts no restart |
+| The kill tests at the new boundaries pass | `tests/kill.rs` on the long world, unary and streamed, both shapes: `a_long_call_crashed_at_any_append` (both faults), `a_long_call_dropped_at_any_poll`, `a_long_call_suspended_at_any_poll_changes_nothing` (`restart_limit: 1`), `a_long_call_crashed_while_suspending`, `a_parking_long_call_dropped_at_any_poll`; each with the oracle and the audit. They cut after the tool returned and before its handle commits, after the handle, during a poll, in a wait, between `Done` and its commit, and in the append of a park |
+| The 0.1.0 fixture logs, open and finished, still resume | `tests/fixtures.rs`, unchanged for format 1, and the format 2 logs of 31.2 |
 
-Also: unit tests of the grammar (each rule of 31.7), of the restart count, of
-`close_open` and `close_open_intent` past a handle, of decoding `tool_call_submitted`
-in formats 1, 2 and 3, and of the live table of 31.3 (no poller, a handle that does not
-decode). `tests/resume.rs`: a submitted call whose poller is gone on resume; a suspend
-during a poll and during a wait, which writes `RunSuspended` and is not counted.
+Also in `tests/long.rs`: `a_suspend_while_submitting_polling_or_waiting` (a suspend in
+the tool that submits within the grace commits `ToolCallSubmitted` and parks without a
+poll; a suspend during a poll or a wait; none counted, at `restart_limit: 1`),
+`no_poller_live_or_at_resume`, `a_failed_result_with_a_handle_is_recorded_and_cancelled`,
+`a_handle_that_does_not_decode_is_a_failed_result`, and the three fork cases of 31.4.
+Unit tests: the grammar (each rule of 31.7), both counts, `close_open` and
+`close_open_intent` past a handle and not past a plain suspend, and decoding
+`tool_call_submitted` in formats 1, 2 and 3.
 
 ### 31.12 Docs
 
@@ -3020,24 +3052,39 @@ best effort and runs after the close is committed. The README and the crate docs
 paragraph, and the CHANGELOG lists the items and log format 3. later.md section 5 gets
 a line that points here.
 
-### 31.13 Questions for the advisor
+### 31.13 Decisions on the open questions
 
-1. **The deadline's event.** `ToolCallInterrupted { Some(gave up) }`, which does not
-   reset the restart count, or `ToolCallFinished { Returned(failed) }`, which does?
-   The plan takes the first: the work did not return.
-2. **`ToolCallSubmitted` resets the count**, besides the rule that a resume with a
-   handle open is not counted (31.8). Right, or should only the second rule hold?
-3. **A misconfigured long tool** (no poller, a handle that does not decode or record)
-   gets a failed `ToolCallFinished` and the run goes on (31.3). Is that right, or
-   should it end the run?
-4. **`cancel` in `abandon`** gets an empty context with the key and token, since
-   `abandon` takes none (31.5). Acceptable, or should `cancel` take no context?
-5. **`park_after_ms` default 60 s**, not recorded. Or `u64::MAX`, so that parking is
-   opt-in?
-6. **The grammar** requires `ToolCallSubmitted` directly after its intent (31.7). Too
-   strict for a later parallel-calls row, or right for now?
-7. **Format 2 fixtures.** The upcast does not need them; the plan adds three anyway
-   (31.2). Keep, drop, or add more kinds?
-8. **No `Progress::Submitted`**, since the committed event shows it (31.1). Agreed?
-9. **`DecodeError::NotInFormat`** for a `tool_call_submitted` row of format 1 or 2.
-   A new variant, or `Json`?
+The advisor's answers, taken as the decisions:
+
+1. The deadline closes with `ToolCallInterrupted { Some(gave up) }`. The work did not
+   return, and the count must not start over on it.
+2. `ToolCallSubmitted` starts the restart count over, and a resume with a handle open
+   is not counted. The pending count (31.8) starts at it too.
+3. A misconfigured long tool gets a failed result and the run goes on. The result says
+   that the work was started.
+4. `cancel` in `abandon` gets an empty context with the key and the token. `cancel`
+   keeps its context parameter: in a take it carries the host's values.
+5. `park_after_ms` is 60 s by default, not recorded. `u64::MAX` opts out.
+6. `ToolCallSubmitted` directly after its intent is right for now. A parallel-calls row
+   will redo the tool grammar anyway.
+7. The three format 2 fixtures are kept, written by `038cfb2`, which each file records.
+8. No `Progress::Submitted`: `Progress::Committed` carries the event.
+9. `DecodeError::NotInFormat` is a new variant: the row is well formed, in the wrong
+   format.
+
+### 31.14 Advisor review
+
+| Point | What was done |
+|---|---|
+| Blocking 1: a poll that crashes the app is bounded only by the tool's deadline | The pending count and `DurableOptions::pending_restart_limit`, default 100, not recorded (31.8). At the limit the take ends the run as `RestartLimit`: close, then `cancel`. Test: `the_pending_restart_limit_ends_a_poll_that_drops_the_take_every_time` |
+| Blocking 2: prove the layer path first, both ways | The first commit of the code is `tests/long.rs` with a proceeding and a denying layer over a handler-table entry, through Rig 0.47.2's public API. Both pass. The durable runs follow: `a_proceeding_layer_lets_a_long_tool_submit`, `a_refusing_layer_stops_a_long_tool`. Submit stays on the handler table |
+| Forks: a poll is not covered by the commit guard | The submitted branch sits after `not_dry()` (31.4). Tests: a fork at a submitted open call is `ForkPoint` with no poll; a fork that copies a closed submitted call resumes with no poller; `dropped` lists a pending submitted call as open |
+| The deadline's wording | "`name` did not finish before its deadline and the run stopped waiting. It may still take effect. Check before trying again." The no-poller answers say that the work was started (31.3, 31.4) |
+| `cancel` inline can hang `abandon` | Bounded on the clock by `suspend_grace_ms`, then left (31.5) |
+| A submit with a failed result or `Err` | Polled only on a result that is not failed; otherwise recorded as it is, then `cancel` (31.3). Test: `a_failed_result_with_a_handle_is_recorded_and_cancelled` |
+| A suspend during the tool that submits within the grace | Commits `ToolCallSubmitted` and parks without a poll. Test: `a_suspend_while_submitting_polling_or_waiting` |
+| The look-back's stop | Stops at the first row that is not `RunResumed`, `RunSuspended` or `ToolCallSubmitted`; a plain suspended run and a fresh fork close nothing. Unit tests in `src/driver/log/tests.rs` and `src/driver/open.rs` |
+| A stream that ends with `Parked` | `a_parked_run_resumed_early_parks_again` checks `Progress::Polled`, then `RunSuspended` committed, then the end |
+| `DroppedCall.submitted` | Not now, as advised: `DroppedCall` is `non_exhaustive` |
+| Answers Q1 to Q9 | Taken as the decisions (31.13) |
+

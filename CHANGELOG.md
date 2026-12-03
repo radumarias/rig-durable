@@ -28,13 +28,29 @@ break. See "Versions and stability" in the README for what is promised across ve
   retry-safe, refuses a fork point the source's replay does not reach
   (`RunError::ForkPoint`), and never writes to `from`. Design note, section 30.
 - `RunStarted::fork: Option<ForkOrigin>`: where a forked run came from.
+- Long tool calls. A tool that starts work which outlives the call publishes
+  `Submitted { handle, deadline_ms }` in its result context, and a `LongPoll`
+  registered for its name with `DurableAgent::with_long_poll` reads the work's state
+  (`Polled::Pending` or `Polled::Done`) until it is done. The handle is recorded in a
+  new event, `ToolCallSubmitted`, so a resume polls the same work and never runs the
+  tool again. The tool is still dispatched through the handler table, so a layer that
+  refuses it stops it before anything is submitted. A resume while the work is pending
+  is not a restart; `DurableOptions::pending_restart_limit` (default 100) ends a run
+  whose poll keeps crashing the app. A wait longer than `DurableOptions::park_after_ms`
+  (default 60 s) parks the run: `RunSuspended` is committed and the take returns
+  `RunError::Parked { retry_after_ms }`. The deadline, `abandon` and the restart limits
+  close a submitted call, then call `LongPoll::cancel`, best effort. `Progress::Polled`
+  shows each pending poll on the stream. Design note, section 31.
+- `DecodeError::NotInFormat`: a row of a kind its log format does not have.
 
 ### Changed
 
-- The log format is 2 (`LOG_FORMAT`). A format 1 `RunStarted` is read with `fork:
-  None`; every other event is the same in both. Logs written by 0.1.0, open or
-  finished, still resume, and CI resumes fixture logs written by it. 0.1.0 refuses
-  every run this version writes, as `LogTooNew`, and leaves it untouched.
+- The log format is 3 (`LOG_FORMAT`). Format 2 added `RunStarted::fork`, and a format
+  1 `RunStarted` is read with `fork: None`. Format 3 adds `tool_call_submitted`; every
+  other event is the same in all three. Logs written by 0.1.0, and by builds of format
+  2, open or finished, still resume, and CI resumes fixture logs written by both. 0.1.0
+  and builds of format 2 refuse every run this version writes, as `LogTooNew`, and
+  leave it untouched.
 
 ## [0.1.0] - 2026-12-03
 

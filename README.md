@@ -69,6 +69,13 @@ turn, for "answer again": the fork goes on from there without running the tools 
 earlier turns again. Effects of the dropped turns are not undone; `fork` returns their
 tool calls, so fork after the last effect you want kept.
 
+A tool whose work outlives the call (a CI job, a long conversion, a person's approval)
+publishes `Submitted { handle, deadline_ms }` in its result context; register a
+`LongPoll` for it with `DurableAgent::with_long_poll`. The handle is recorded, so a
+resume polls the same work and never runs the tool again. A long wait parks the run
+(`RunError::Parked`): resume it later, or when you learn the work is done. `poll` must
+only read; `cancel` is called, best effort, when the run gives the work up.
+
 A `RunError` keeps the cause of a storage failure as its `source()`, not in its message:
 print the chain, with `anyhow`'s `{:#}` or by walking `source()`.
 
