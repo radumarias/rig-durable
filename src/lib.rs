@@ -16,9 +16,13 @@
 //! feature, the `conformance` module holds the suite that every [`Storage`] backend must
 //! pass.
 //!
-//! This release starts new runs and drives them live ([`DurableAgent::start`],
-//! [`DurableAgent::stream`]). Resuming a run after a restart comes in the next releases.
-//! The design is in `docs/design.md` in the repository.
+//! [`DurableAgent::start`] and [`DurableAgent::stream`] start a run, or find the run a
+//! retried call started. [`DurableAgent::resume`] and [`DurableAgent::resume_stream`]
+//! continue a run that a crash, a dropped future or [`DurableAgent::suspend`] stopped, by
+//! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on. Leases
+//! are not renewed yet while a run is driven: until they are, a step that outlasts
+//! `lease_ttl_ms` lets a waiting worker take the run over. The design is in
+//! `docs/design.md` in the repository.
 
 #![forbid(unsafe_code)]
 

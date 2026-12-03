@@ -6,12 +6,15 @@
 //! from the [`Log`] after its event was committed. [`Writer::commit`] decodes each event
 //! from its encoded form before it appends anything, so a live take feeds the machine
 //! exactly what a replay of the log would, and an event no build could read is never
-//! written.
+//! written. A resumed take fills the same [`Log`] from storage, and the same steps then
+//! find their recorded attempts (design note, section 6).
 
 mod log;
 mod model;
+pub(crate) mod open;
 mod tool;
 mod unforce;
+mod watch;
 
 use futures::channel::mpsc::UnboundedSender;
 use rig_agent::Agent;
@@ -22,11 +25,15 @@ use rig_core::tool::ToolContext;
 use crate::agent::Progress;
 use crate::clock::Clock;
 use crate::error::{RunError, failure, failure_of};
-use crate::event::{Event, FailureKind, RunFailure, RunFinished, RunStarted, RunSummary};
-use crate::id::RunId;
+use crate::event::{
+    Event, FailureKind, ModelCallInterrupted, RunFailure, RunFinished, RunStarted, RunSummary,
+    RunSuspended,
+};
+use crate::id::{RunId, Seq};
 use crate::storage::{Fence, Storage, StoredEvent};
 
 pub(crate) use log::Log;
+pub(crate) use watch::{Signal, Waited, Watch};
 
 /// Why the steps stopped without an answer.
 #[derive(Debug)]
@@ -35,6 +42,10 @@ pub(crate) enum Stop {
     /// the open intent when the stop has one (a fatal tool dispatch error), else with
     /// the close of the open intent. Boxed: a stop is rare and the pair is large.
     Run(Box<(RunFailure, Option<Event>)>),
+    /// `suspend` stopped the run before an effect, or dropped a model call or a wait:
+    /// `finish` appends `RunSuspended`, after the close of the open model call when
+    /// there is one, in one transaction (design note, section 14).
+    Suspend(Option<ModelCallInterrupted>),
     /// An error about the host: nothing more is written and the run stays open.
     Host(RunError),
 }
@@ -77,6 +88,13 @@ pub(crate) enum CommitError {
 }
 
 impl CommitError {
+    /// The error, as a host sees it.
+    pub(crate) fn into_error(self) -> RunError {
+        match self {
+            CommitError::Unrecordable { error, .. } | CommitError::Host(error) => error,
+        }
+    }
+
     /// The [`Stop`] of a step whose commit failed: an event that cannot be recorded
     /// ends the run, a failed append is the host's.
     fn stop(self) -> Stop {
@@ -106,53 +124,90 @@ pub(crate) struct Writer<'a, S> {
     pub(crate) progress: Option<UnboundedSender<Progress>>,
 }
 
+/// Appends `events` to `run` in one transaction after `after`, under `fence`. Each event
+/// is encoded and decoded back before anything is written; on `Ok` the decoded events
+/// were sent as [`Progress::Committed`] and are returned with their seqs.
+pub(crate) async fn append<S: Storage>(
+    storage: &S,
+    clock: &dyn Clock,
+    run: &RunId,
+    fence: &Fence,
+    after: Seq,
+    events: Vec<Event>,
+    progress: Option<&UnboundedSender<Progress>>,
+) -> Result<Vec<(Seq, Event)>, CommitError> {
+    let at_ms = clock.now_ms();
+    let mut seq = after;
+    let mut rows = Vec::with_capacity(events.len());
+    let mut decoded = Vec::with_capacity(events.len());
+    for event in &events {
+        seq = seq.next();
+        let kind = event.kind();
+        let row = event
+            .encode(at_ms)
+            .map_err(|error| CommitError::Unrecordable {
+                kind,
+                error: RunError::Encode(error),
+            })?;
+        let back = StoredEvent::from_new(seq, &row).decode().map_err(|error| {
+            CommitError::Unrecordable {
+                kind,
+                error: RunError::Decode(error),
+            }
+        })?;
+        rows.push(row);
+        decoded.push((seq, back));
+    }
+    let last = storage
+        .append(run, fence, after, &rows)
+        .await
+        .map_err(|error| CommitError::Host(error.into()))?;
+    if last != seq {
+        return Err(CommitError::Host(RunError::Internal(format!(
+            "the storage answered seq {last} to an append ending at {seq}"
+        ))));
+    }
+    if let Some(progress) = progress {
+        for (seq, event) in &decoded {
+            // A closed receiver means the stream, and with it this future, is being
+            // dropped.
+            let _ = progress.unbounded_send(Progress::Committed {
+                seq: *seq,
+                event: Box::new(event.clone()),
+            });
+        }
+    }
+    Ok(decoded)
+}
+
 impl<S: Storage> Writer<'_, S> {
     /// Commits `events` in one transaction after the log's last seq. Each event is
     /// encoded and decoded back before anything is written; on `Ok` the decoded events
     /// are in the log and were sent as [`Progress::Committed`].
+    ///
+    /// Refuses with a divergence while the log holds a recorded event that no step has
+    /// read: nothing is ever appended after events the machine did not reach. That also
+    /// makes events left over after `Done` a divergence (design note, section 6).
     pub(crate) async fn commit(&mut self, events: Vec<Event>) -> Result<(), CommitError> {
-        let at_ms = self.clock.now_ms();
-        let after = self.log.last();
-        let mut seq = after;
-        let mut rows = Vec::with_capacity(events.len());
-        let mut decoded = Vec::with_capacity(events.len());
-        for event in &events {
-            seq = seq.next();
-            let kind = event.kind();
-            let row = event
-                .encode(at_ms)
-                .map_err(|error| CommitError::Unrecordable {
-                    kind,
-                    error: RunError::Encode(error),
-                })?;
-            let back = StoredEvent::from_new(seq, &row).decode().map_err(|error| {
-                CommitError::Unrecordable {
-                    kind,
-                    error: RunError::Decode(error),
-                }
-            })?;
-            rows.push(row);
-            decoded.push((seq, back));
+        if let Some((seq, event)) = self.log.unread() {
+            let kinds: Vec<&str> = events.iter().map(Event::kind).collect();
+            return Err(CommitError::Host(log::divergence(
+                *seq,
+                format!("no more recorded steps before {}", kinds.join(" and ")),
+                event,
+            )));
         }
-        let last = self
-            .storage
-            .append(&self.run, &self.fence, after, &rows)
-            .await
-            .map_err(|error| CommitError::Host(error.into()))?;
-        if last != seq {
-            return Err(CommitError::Host(RunError::Internal(format!(
-                "the storage answered seq {last} to an append ending at {seq}"
-            ))));
-        }
-        for (seq, event) in decoded {
-            if let Some(progress) = &self.progress {
-                // A closed receiver means the stream, and with it this future, is being
-                // dropped.
-                let _ = progress.unbounded_send(Progress::Committed {
-                    seq,
-                    event: Box::new(event.clone()),
-                });
-            }
+        let committed = append(
+            self.storage,
+            self.clock,
+            &self.run,
+            &self.fence,
+            self.log.last(),
+            events,
+            self.progress.as_ref(),
+        )
+        .await?;
+        for (seq, event) in committed {
             self.log.push(seq, event);
         }
         Ok(())
@@ -177,6 +232,8 @@ pub(crate) struct Take<'a, S> {
     pub(crate) started: RunStarted,
     /// The host's inbound tool context; each call gets a copy with its key.
     pub(crate) context: ToolContext,
+    /// What the take's waits watch.
+    pub(crate) watch: Watch,
 }
 
 impl<S: Storage> Take<'_, S> {
@@ -221,7 +278,8 @@ impl<S: Storage> Take<'_, S> {
 
     /// Ends the take. An answer or a run failure is recorded as `RunFinished`, after the
     /// event that closes the open intent, in one transaction; the answer is returned
-    /// only once that is durable. A host error writes nothing.
+    /// only once that is durable. A suspend is recorded as `RunSuspended`, after the
+    /// close of an open model call. A host error writes nothing.
     ///
     /// The response returned is the machine's, which keeps
     /// `PromptResponse::output_tool_calls`; the one in `RunFinished` reads back with 0,
@@ -234,6 +292,17 @@ impl<S: Storage> Take<'_, S> {
         let (result, close) = match outcome {
             Ok(response) => (Ok(response), None),
             Err(Stop::Host(error)) => return Err(error),
+            Err(Stop::Suspend(close)) => {
+                let events = close
+                    .map(Event::ModelCallInterrupted)
+                    .into_iter()
+                    .chain([Event::RunSuspended(RunSuspended {})])
+                    .collect();
+                return match self.writer.commit(events).await {
+                    Ok(()) => Err(RunError::Suspended),
+                    Err(error) => Err(error.into_error()),
+                };
+            }
             Err(Stop::Run(stop)) => {
                 let (failure, close) = *stop;
                 (Err(failure), close)

@@ -1,0 +1,377 @@
+//! The kill tests of row D-06 (design note, section 15): a run cut at any step
+//! boundary, by a crash at an append, a dropped future or a suspend, once or twice, is
+//! resumed and ends with the same result as an unbroken run, except where a call to a
+//! tool not safe to repeat was cut off, which the model is told.
+//!
+//! The world, the schedules and the oracle are in `common::world`. Every schedule here
+//! runs one worker at a time: a second worker taking a run over while the first still
+//! drives it is D-07's.
+
+mod common;
+
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+use common::world::*;
+use rig_durable::{AppendFault, Event};
+
+const FAULTS: [AppendFault; 2] = [AppendFault::BeforeCommit, AppendFault::AfterCommit];
+const MODES: [Mode; 2] = [Mode::Unary, Mode::Streamed];
+
+/// A world's model and the unbroken runs of its schedules.
+struct Script {
+    shape: Shape,
+    flaky: bool,
+    restart_limit: u32,
+    unary: References,
+    streamed: References,
+}
+
+impl Script {
+    fn new(shape: Shape, flaky: bool, restart_limit: u32) -> Self {
+        Self {
+            shape,
+            flaky,
+            restart_limit,
+            unary: References::of(shape, flaky, Mode::Unary, restart_limit),
+            streamed: References::of(shape, flaky, Mode::Streamed, restart_limit),
+        }
+    }
+
+    /// Section 8's two calls in one reply.
+    fn section8() -> Self {
+        Self::new(Shape::Section8, false, 5)
+    }
+
+    /// One call a turn, each request failing once with a retryable error.
+    fn three_turns() -> Self {
+        Self::new(Shape::ThreeTurns, true, 5)
+    }
+
+    /// The unbroken runs of a schedule's first mode, whose polls and appends a matrix
+    /// counts.
+    fn first(&self, schedule: &Schedule) -> &References {
+        match schedule.first {
+            Mode::Unary => &self.unary,
+            Mode::Streamed => &self.streamed,
+        }
+    }
+
+    /// Runs `schedule` with `faults` in a new world and checks it against the unbroken
+    /// runs of its last mode.
+    fn check(&self, schedule: &Schedule, faults: &[(u64, AppendFault)]) -> Verdict {
+        let world = World::new(self.shape, self.flaky, self.restart_limit);
+        for &(n, fault) in faults {
+            world.storage.fail_append(n, fault);
+        }
+        let ran = world.run(schedule);
+        let last = ran.takes.last().unwrap().mode;
+        let references = match last {
+            Mode::Unary => &self.unary,
+            Mode::Streamed => &self.streamed,
+        };
+        let mixed = ran.takes.iter().any(|take| take.mode != last);
+        match world.check(&ran, references, mixed) {
+            Ok(verdict) => verdict,
+            Err(error) => panic!(
+                "{error}\nschedule {schedule:?}, faults {faults:?}\nkinds {:?}\ntakes {:#?}",
+                world.events().iter().map(Event::kind).collect::<Vec<_>>(),
+                ran.takes
+            ),
+        }
+    }
+}
+
+/// What a matrix saw.
+#[derive(Debug, Default)]
+struct Tally {
+    runs: usize,
+    told: usize,
+    restart_limit: usize,
+}
+
+impl Tally {
+    fn add(&mut self, verdict: Verdict) {
+        self.runs += 1;
+        self.told += usize::from(verdict.told);
+        self.restart_limit += usize::from(verdict.restart_limit);
+    }
+}
+
+fn faults_once(script: &Script, schedule: &Schedule) -> Tally {
+    let mut tally = Tally::default();
+    for n in 1..=script.first(schedule).appends {
+        for fault in FAULTS {
+            tally.add(script.check(schedule, &[(n, fault)]));
+        }
+    }
+    tally
+}
+
+/// Two faults: the first at any append, the second at any of the `span` appends after
+/// it.
+fn faults_twice(script: &Script, schedule: &Schedule, span: u64) -> Tally {
+    let mut tally = Tally::default();
+    for first in 1..=script.first(schedule).appends {
+        for second in first + 1..=first + span {
+            for a in FAULTS {
+                for b in FAULTS {
+                    tally.add(script.check(schedule, &[(first, a), (second, b)]));
+                }
+            }
+        }
+    }
+    tally
+}
+
+#[test]
+fn a_crash_at_any_append() {
+    for script in [Script::section8(), Script::three_turns()] {
+        for mode in MODES {
+            let tally = faults_once(&script, &Schedule::new(mode));
+            assert!(
+                tally.told > 0 && tally.told < tally.runs,
+                "{mode:?}: {tally:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_crashes_at_any_appends() {
+    let script = Script::section8();
+    for mode in MODES {
+        // The second fault anywhere in the takes the first one leaves: a resumed run
+        // appends `RunResumed` and the closes of what was open.
+        let span = script.first(&Schedule::new(mode)).appends + 4;
+        let tally = faults_twice(&script, &Schedule::new(mode), span);
+        assert!(tally.told > 0 && tally.told < tally.runs, "{tally:?}");
+        assert_eq!(tally.restart_limit, 0);
+    }
+}
+
+#[test]
+fn a_retried_start_finds_its_run_after_a_crash() {
+    let script = Script::section8();
+    for mode in MODES {
+        let schedule = Schedule {
+            entry: Entry::Start,
+            ..Schedule::new(mode)
+        };
+        faults_once(&script, &schedule);
+    }
+}
+
+#[test]
+fn a_run_cut_in_one_mode_goes_on_in_the_other() {
+    for script in [Script::section8(), Script::three_turns()] {
+        for (first, then) in [(Mode::Unary, Mode::Streamed), (Mode::Streamed, Mode::Unary)] {
+            let schedule = Schedule {
+                first,
+                then,
+                ..Schedule::new(first)
+            };
+            let tally = faults_once(&script, &schedule);
+            assert!(tally.told > 0, "{tally:?}");
+            for n in 1..=script.first(&schedule).polls {
+                script.check(&schedule.clone().cut([Cut::Drop(n)]), &[]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drop_at_any_poll() {
+    for script in [Script::section8(), Script::three_turns()] {
+        for mode in MODES {
+            for same_value in [false, true] {
+                let schedule = Schedule {
+                    same_value,
+                    ..Schedule::new(mode)
+                };
+                let mut tally = Tally::default();
+                for n in 1..=script.first(&schedule).polls {
+                    tally.add(script.check(&schedule.clone().cut([Cut::Drop(n)]), &[]));
+                }
+                assert!(tally.told > 0, "{tally:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn two_drops_at_any_polls() {
+    let script = Script::section8();
+    for (mode, same_value) in [(Mode::Unary, false), (Mode::Streamed, true)] {
+        let schedule = Schedule {
+            same_value,
+            ..Schedule::new(mode)
+        };
+        let polls = script.first(&schedule).polls;
+        // Every first drop; the second take, which polls more than the first as it
+        // reads and replays the log, at every third poll.
+        for first in 1..=polls {
+            for second in (1..=polls + 20).step_by(3) {
+                script.check(
+                    &schedule.clone().cut([Cut::Drop(first), Cut::Drop(second)]),
+                    &[],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_suspend_at_any_poll_changes_nothing() {
+    for script in [Script::section8(), Script::three_turns()] {
+        for mode in MODES {
+            for same_value in [false, true] {
+                let schedule = Schedule {
+                    same_value,
+                    ..Schedule::new(mode)
+                };
+                let mut suspended = 0;
+                for n in 0..=script.first(&schedule).polls {
+                    let schedule = schedule.clone().cut([Cut::Suspend(n)]);
+                    let verdict = script.check(&schedule, &[]);
+                    // Exactly the unbroken run: the tools ran once each, the model was
+                    // told nothing, and no restart was counted.
+                    assert!(!verdict.told, "{schedule:?}");
+                    assert_eq!(verdict.counted, 0, "{schedule:?}");
+                    assert_eq!((verdict.appends, verdict.searches), (1, 1), "{schedule:?}");
+                    suspended += usize::from(verdict.suspends > 0);
+                }
+                assert!(suspended > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn two_suspends_change_nothing() {
+    let script = Script::section8();
+    for mode in MODES {
+        let schedule = Schedule {
+            same_value: true,
+            ..Schedule::new(mode)
+        };
+        let polls = script.first(&schedule).polls;
+        for first in (1..=polls).step_by(2) {
+            for second in (1..=polls + 20).step_by(4) {
+                let schedule = schedule
+                    .clone()
+                    .cut([Cut::Suspend(first), Cut::Suspend(second)]);
+                let verdict = script.check(&schedule, &[]);
+                assert!(!verdict.told && verdict.counted == 0, "{schedule:?}");
+                assert_eq!((verdict.appends, verdict.searches), (1, 1), "{schedule:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crash_while_suspending() {
+    // The next append after the signal fails: the take's own commit, or its
+    // `RunSuspended`, which then does not excuse the next `RunResumed`.
+    let script = Script::section8();
+    for mode in MODES {
+        let schedule = Schedule::new(mode);
+        let mut tally = Tally::default();
+        for n in 1..=script.first(&schedule).polls {
+            for fault in FAULTS {
+                tally.add(script.check(
+                    &schedule.clone().cut([Cut::SuspendThenFault(n, fault)]),
+                    &[],
+                ));
+            }
+        }
+        assert!(tally.told > 0, "{tally:?}");
+    }
+}
+
+#[test]
+fn the_restart_limit_ends_a_run_that_makes_no_progress() {
+    // A limit of 2: one retry. The oracle checks that the run ends with `RestartLimit`
+    // exactly when the log counts two restarts in a row.
+    let script = Script::new(Shape::Section8, false, 2);
+    for mode in MODES {
+        // A restart is counted only up to the next outcome: the second fault near the
+        // first.
+        let tally = faults_twice(&script, &Schedule::new(mode), 4);
+        assert!(
+            tally.restart_limit > 0 && tally.restart_limit < tally.runs,
+            "{tally:?}"
+        );
+    }
+}
+
+/// xorshift64*, for schedules that are the same on every machine.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n.max(1)
+    }
+
+    fn mode(&mut self) -> Mode {
+        MODES[self.below(2) as usize]
+    }
+
+    fn fault(&mut self) -> AppendFault {
+        FAULTS[self.below(2) as usize]
+    }
+}
+
+#[test]
+fn seeded_random_schedules() {
+    // Crashes, drops and suspends mixed, over the three-turn script whose model fails
+    // each request once. At most `restart_limit - 1` cuts that can count as a restart,
+    // so every run ends with its answer.
+    const SEEDS: u64 = 300;
+    let script = Script::three_turns();
+    for seed in 1..=SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let (first, then) = (rng.mode(), rng.mode());
+        let references = match first {
+            Mode::Unary => &script.unary,
+            Mode::Streamed => &script.streamed,
+        };
+        let (polls, appends) = (references.polls as u64, references.appends);
+        let mut crashes = 0;
+        let mut cuts = Vec::new();
+        for _ in 0..rng.below(7) {
+            let poll = 1 + rng.below(polls + 10) as usize;
+            let cut = match rng.below(5) {
+                0 => Cut::Suspend(poll),
+                _ if crashes == script.restart_limit - 1 => Cut::None,
+                1 => Cut::Drop(poll),
+                2 => Cut::Fault(1 + rng.below(appends), rng.fault()),
+                3 => Cut::SuspendThenFault(poll, rng.fault()),
+                _ => Cut::None,
+            };
+            crashes += u32::from(!matches!(cut, Cut::Suspend(_) | Cut::None));
+            cuts.push(cut);
+        }
+        let schedule = Schedule {
+            first,
+            then,
+            entry: if rng.below(2) == 0 {
+                Entry::Auto
+            } else {
+                Entry::Start
+            },
+            cuts,
+            same_value: rng.below(2) == 0,
+        };
+        let checked = catch_unwind(AssertUnwindSafe(|| script.check(&schedule, &[])));
+        match checked {
+            Ok(verdict) => assert!(!verdict.restart_limit, "seed {seed}"),
+            Err(panic) => {
+                eprintln!("seeded_random_schedules failed with seed {seed}");
+                resume_unwind(panic)
+            }
+        }
+    }
+}

@@ -70,24 +70,40 @@ fn new_refuses_hooks_and_dynamic_context() {
 }
 
 #[test]
-fn a_used_run_id_is_refused_without_taking_its_lease() {
+fn a_used_run_id_is_refused_or_found_without_taking_its_lease() {
     block_on(async {
         let storage = MemoryStorage::new();
+        let model = section8_model();
         let agent = DurableAgent::new(
-            section8_agent(section8_model(), &Probe::default()),
+            section8_agent(model.clone(), &Probe::default()),
             storage.clone(),
             DurableOptions::default(),
         )
         .unwrap();
-        agent
+        let first = agent
             .start(r1(), RunInput::new(PROMPT), ToolContext::new())
             .await
             .unwrap();
 
+        // Another input is refused.
+        let other = agent
+            .start(r1(), RunInput::new("Something else"), ToolContext::new())
+            .await;
+        assert!(matches!(other, Err(RunError::RunIdReused)), "{other:?}");
+        let history =
+            RunInput::new(PROMPT).with_history([rig_core::completion::Message::user("hi")]);
+        let other = agent.start(r1(), history, ToolContext::new()).await;
+        assert!(matches!(other, Err(RunError::RunIdReused)), "{other:?}");
+        // The same input finds the finished run: its recorded answer, and nothing runs.
         let again = agent
             .start(r1(), RunInput::new(PROMPT), ToolContext::new())
-            .await;
-        assert!(matches!(again, Err(RunError::RunIdReused)), "{again:?}");
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&first).unwrap()
+        );
+        assert_eq!(model.request_count(), 2);
         assert_eq!(storage.appends(), 10);
         // One take so far: the next is epoch 2.
         let Acquired::Taken(lease) = storage
@@ -208,7 +224,7 @@ fn a_run_driven_here_is_busy_until_its_future_ends_or_drops() {
 
     // Ended: no longer busy, and the run is finished.
     let again = block_on(agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
-    assert!(matches!(again, Err(RunError::RunIdReused)), "{again:?}");
+    assert_eq!(again.unwrap().output(), "done");
 }
 
 #[test]
@@ -223,9 +239,22 @@ fn a_dropped_run_leaves_the_busy_set() {
     let mut first = Box::pin(agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
     until_started(&mut first, &wait);
     drop(first);
-    // Not busy: the run exists, so a new start is refused as reused.
+    // Not busy: the same value resumes the run at once, reclaiming its own lease. The
+    // tool, which states nothing, was cut off and is not run again.
     let again = block_on(agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
-    assert!(matches!(again, Err(RunError::RunIdReused)), "{again:?}");
+    assert_eq!(again.unwrap().output(), "done");
+    let events = block_on(events(agent.storage(), &r1()));
+    assert_eq!(
+        kinds(&events)[3..],
+        [
+            "tool_call_started",
+            "run_resumed",
+            "tool_call_interrupted",
+            "model_call_started",
+            "model_call_finished",
+            "run_finished"
+        ]
+    );
 }
 
 #[test]
@@ -736,9 +765,14 @@ fn runs_are_send() {
     .unwrap();
     send(&agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
     send(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&agent.resume(&r1(), ToolContext::new()));
+    send(&agent.resume_stream(r1(), ToolContext::new()));
+    send(&agent.suspend(&r1()));
+    send(&agent.abandon(&r1(), "gone"));
     send(&agent.delete(&r1()));
     send(&agent.open_runs());
     let _ = agent
         .stream(r1(), RunInput::new(PROMPT), ToolContext::new())
         .boxed();
+    let _ = agent.resume_stream(r1(), ToolContext::new()).boxed();
 }
