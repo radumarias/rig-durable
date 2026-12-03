@@ -80,7 +80,10 @@ These came from the owner. A row that seems to need a different answer stops and
 | [D-08](https://github.com/radumarias/rig-durable/issues/8) | Native SQLite backend with `rusqlite`, behind a feature | Sonnet | high | - | D-04 | The conformance suite passes on it; data survives a process restart |
 | [D-09](https://github.com/radumarias/rig-durable/issues/9) | Browser SQLite backend with `sqlite-wasm-rs` on OPFS, behind a feature, with a test run in a headless browser | Opus | high | - | D-04 | The conformance suite passes in the browser; data survives a reload |
 
-The `Storage` trait starts from this sketch. D-02 may change it.
+The `Storage` trait started from this sketch. D-02 changed it: see section 12 of
+[docs/design.md](docs/design.md). There `append` is fenced by the lease and checked
+against the last sequence number, the clock is passed in, and the futures are `Send` on
+native targets.
 
 ```rust
 #[async_trait(?Send)] // single-threaded on Wasm
