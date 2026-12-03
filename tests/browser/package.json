@@ -1,0 +1,9 @@
+{
+  "name": "rig-durable-browser-tests",
+  "private": true,
+  "type": "module",
+  "description": "Runs the OPFS backend's tests in headless Chromium: node run.mjs",
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

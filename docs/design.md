@@ -874,8 +874,8 @@ sets `reclaim_own_leases` only if it knows no other process can use the database
 crash, the restarted app takes its own lease back at once, with a new epoch that fences
 anything the old process might still write. That knowledge must come from a lock. In a
 browser it comes from the OPFS database itself, where the sync-access-handle VFS lets
-only one worker open the database (D-09 confirms it), or from a Web Lock, as Pi Durable
-advises for IndexedDB. Natively it comes from SQLite's `locking_mode = EXCLUSIVE` or a
+only one worker open the database (D-09 confirmed it, section 23), or from a Web
+Lock, as Pi Durable advises for IndexedDB. Natively it comes from SQLite's `locking_mode = EXCLUSIVE` or a
 lock file. Without such a lock, two processes with one id would take the run from each
 other at every step: promise 2 would still hold, but each in-flight `Unsafe` call would be
 answered "interrupted".
@@ -1251,3 +1251,182 @@ Where the sketches above left a choice open, D-03 took the smallest one:
   commits nothing.
 - **Not in D-03.** The `Clock` trait, `RunError` and `DurableOptions` are D-05's
   (section 2.5).
+
+## 21. Changes made by D-04
+
+D-04 adds the conformance suite that every `Storage` backend runs (sections 11 and 12).
+
+- **Where it lives.** In the crate, as the module `rig_durable::conformance` behind the
+  `conformance` feature, so that D-08's native backend, D-09's browser backend and any
+  backend outside this repo run the same checks from their own tests. It adds no
+  dependency.
+- **Its shape.** `conformance::run(new_storage)` runs `Case::ALL`;
+  `conformance::run_with_faults(new_storage)` adds `Case::FAULTS` for a backend that
+  implements `AppendFaults` (`fail_next_append(AppendFault)`), as `MemoryStorage` does.
+  `new_storage` is a closure returning a future of a new, empty storage; it is called
+  once per case, so an async open (OPFS) fits. Both return a `Report` of passed and
+  failed cases, each failure with what was expected and what the backend did;
+  `Report::assert_ok` panics with all of them. A case never panics itself.
+- **Wasm.** The suite is plain `async` code with no executor, timer, thread or `Send`
+  bound. It runs under `futures::executor::block_on` natively and under
+  `wasm-bindgen-test` in a browser (D-09). Time is always passed in. The one real-time
+  fact it relies on is that the Unix epoch is past: `AppendIgnoresExpiry` appends under
+  a lease that expired at 1 ms, which catches a backend that checks expiry against its
+  own clock.
+- **What it checks.** Appends number a run from 1 and store every field verbatim; load
+  is in seq order (also past seq 9, which a `TEXT` seq would sort wrongly) and `load(after)`
+  is exact for every `after`; runs are separate; an empty append only checks; a wrong
+  `after` gets `Conflict { last }`; the fence is checked before the seq, also with no
+  lease row; a refused multi-event append writes nothing; an append future dropped after
+  any number of polls has written all its events or none (a drop is a crash, section
+  15); expiry is never checked at append; the first take is epoch 1 at `now + ttl`; a
+  live lease excludes other owners with or without `reclaim`, and `Held` names the
+  holder and its expiry; expiry is at `now >= expires_at_ms`, after which the old holder
+  is fenced and cannot renew; the holder retakes its live lease only with `reclaim`, at
+  a new epoch; `renew` sets `now + ttl`, also after expiry while nobody took the lease;
+  a released lease is free at once, also for its last owner without `reclaim`, and a
+  release by a non-holder or for a run without a lease row does nothing; the epoch
+  grows by one at every take across release, re-take and `delete`, so no old fence is
+  accepted again (section 11's frozen worker); `delete` refuses a run whose last event
+  is not `run_finished`, accepts an unknown run and keeps the lease row, under which the
+  run's id starts again at seq 1; `open_runs` lists unfinished runs in `RunId` order and
+  never a run without events. With faults: a fault before commit writes none of a
+  multi-event append, a fault after commit writes all of it.
+- **Rules made explicit.** `open_runs` returns runs in `RunId` order, which is the byte
+  order of the ids (SQLite's `ORDER BY run` with the default `BINARY` collation), and
+  never lists a run with no events; the trait's doc now says so. A backend with
+  transactions should inject `BeforeCommit` after writing the events into the
+  transaction, so that the rollback is what is tested.
+- **The suite is tested.** Its unit tests run it on `MemoryStorage` and on a second,
+  independent reference backend, which pass, and on that reference backend with each of
+  35 seeded bugs (among them a piecewise, non-atomic append, a load in reverse or text
+  order, a lease that ignores its owner, an epoch reset by release or by delete, expiry
+  off by one, a release by anyone, and `open_runs` in write order). A test checks that
+  every bug is caught by the case named for it, and that every case catches at least
+  one bug.
+- **CI.** Clippy (native and wasm32), the tests, the wasm32 build and the minimum-Rust
+  build also run with `--all-features`. Running the suite inside a browser is D-09's.
+
+## 22. Changes made by D-08
+
+D-08 adds the native SQLite backend, `rig_durable::SqliteStorage` (sections 11, 12 and
+14), behind the `sqlite` feature. It follows the note and took these smallest choices:
+
+- **Feature and dependency.** `sqlite = ["dep:rusqlite"]`. `rusqlite` 0.43.0 (needs Rust
+  1.89, below the 1.97.1 pin) with `default-features = false` and `bundled`, so that
+  neither CI nor a user needs a system SQLite, only a C compiler. Its default
+  `ffi-sqlite-wasm-rs` feature belongs to the browser backend and stays off. The
+  dependency sits under `cfg(not(target_arch = "wasm32"))`, the module is not built on
+  wasm32, and enabling `sqlite` there is a `compile_error!` with a message. A host that
+  builds for both lists its features per target.
+- **Opening.** `SqliteStorage::open(path)` sets `busy_timeout` (5 s), `journal_mode =
+  WAL` and `synchronous = FULL` (owner decision 3), and refuses a file that will not
+  switch to the WAL, since the durability promise is made for it. `open_in_memory()` is
+  for tests and has no WAL. Clones share one connection. Two storages, or two processes,
+  may open one file.
+- **Schema.** The tables of section 12, created `IF NOT EXISTS` inside one
+  `BEGIN IMMEDIATE` that also reads and sets `PRAGMA user_version` (1 now). A later
+  version adds its step after the `found < 1` one in `migrate`. A database with a higher
+  version is refused with a `Backend` error and left untouched.
+- **Transactions.** `append`, `acquire` and `delete` run in `BEGIN IMMEDIATE`, so the
+  lease row and `max(seq)` are read under the write lock: another process cannot take
+  the lease or append between the check and the insert, and the fence is checked before
+  the seq. `renew` and `release` are one `UPDATE ... WHERE run, owner, epoch`. `load` and
+  `open_runs` are single reads. `open_runs` takes the kind of each run's last event from
+  SQLite's bare-column rule for `MAX(seq)`; it scans the whole `events` index, which is
+  fine for the one call at start-up it is made for.
+- **The mutex.** `Mutex<Connection>` is locked inside the future's first poll, for one
+  call, and is never held across an `.await`; a poisoned lock is recovered because a
+  panic rolls the open transaction back. So a dropped future has done all its work or
+  none, which `dropped_append_is_all_or_nothing` checks. The calls block the thread for
+  an fsync, or up to the busy timeout when another process writes; v0 accepts it as
+  section 14 says, and a host may wrap them in `spawn_blocking`.
+- **Integers.** SQLite integers are `i64`. A `u64` above `i64::MAX` (a `now_ms` or
+  `at_ms` that large, or a `ttl` that saturates past it) is refused with `Backend`; a
+  stored negative or out-of-range value is reported as a corrupt database.
+- **Faults.** `SqliteStorage::fail_next_append(AppendFault)` is public, like
+  `MemoryStorage::fail_append`, and `AppendFaults` is implemented under the
+  `conformance` feature, so `conformance::run_with_faults` runs. `BeforeCommit` writes
+  the events into the transaction and rolls it back, and wins over a fence or seq error;
+  `AfterCommit` commits and then fails, unless the append was refused.
+- **Tests.** The suite passes on a database file (a new file per case) and in memory,
+  with faults. Restart: the writer closes and reopens in one process; and across
+  processes, the test binary runs itself under an environment variable, process 1
+  writes a log and two leases and `abort()`s without closing the database, process 2
+  reads the log, finds the lease held until its expiry and takes both leases at epoch 2,
+  and the test process then reads the same log and takes them at epoch 3. Also tested:
+  WAL and `synchronous = FULL` after open, a newer schema refused, two storages on one
+  file fencing each other, and out-of-range integers.
+- **CI.** Native clippy, tests and the minimum-Rust build already ran with
+  `--all-features`, which now includes `sqlite`. The wasm32 clippy and build use
+  `--features conformance` instead of `--all-features`. The plain wasm32 build is
+  unchanged.
+
+## 23. Changes made by D-09
+
+D-09 adds the browser backend, `rig_durable::OpfsStorage` (sections 11, 12 and 14),
+behind the `browser` feature. Its choices:
+
+- **Shared code, not a second backend.** `rusqlite` 0.43 builds for `wasm32` on
+  `sqlite-wasm-rs`, so the browser backend is D-08's `SqliteStorage` with another way to
+  open the connection: the schema, the migration, the transactions, the fault injection
+  and the integer checks are one code path on both targets. `src/sqlite.rs` now builds
+  with `sqlite` on native targets or with `browser` on `wasm32`; its `open` and
+  `open_in_memory` stay native, and its `init` takes the journal mode to require.
+  `SqliteStorage` is public on native targets only; `OpfsStorage` in `src/opfs.rs`
+  wraps it.
+- **Feature and dependencies.** `browser = ["dep:rusqlite", "dep:sqlite-wasm-rs",
+  "dep:sqlite-wasm-vfs", "dep:futures-util"]`, all under `cfg(target_arch = "wasm32")`.
+  `rusqlite` 0.43.0 with only `ffi-sqlite-wasm-rs`; `sqlite-wasm-rs` 0.6.3 with
+  `wasm-bindgen`, as a direct dependency, or linking fails; `sqlite-wasm-vfs` 0.3.0 with
+  `sahpool`, the OPFS sync-access-handle pool VFS; `futures-util` 0.3.34 for an async
+  lock. `sqlite-wasm-rs` 0.7.0 is out, but `rusqlite` 0.43 requires `<0.7`. Enabling
+  `browser` on a native target is a `compile_error!`, as `sqlite` is on `wasm32`, so
+  `--all-features` works on neither: CI lists the features per target, and docs.rs
+  builds `conformance` and `sqlite`.
+- **Opening.** `OpfsStorage::open(name).await` installs the pool VFS (name
+  `rig-durable-opfs`, OPFS directory `rig-durable`, not made the default VFS) on the
+  first call in a worker, keeps at least three free slots beyond the files in use (the
+  pool does not grow by itself), and opens `name` without `SQLITE_OPEN_URI`. Opens in a
+  worker run one at a time behind an async lock. The pool VFS does not coordinate two
+  connections to one file, so a second `open` of a name already open in the worker
+  returns the same connection, as a clone does. An empty name and `:memory:` are
+  refused. Browser errors are stringified into `Backend` (section 12).
+- **Journal mode: a rollback journal, measured.** On the pool VFS, `PRAGMA journal_mode
+  = WAL` is answered `delete`: the VFS has no shared memory, as section 12 expected. The
+  backend sets `journal_mode = DELETE` and `synchronous = FULL` and refuses a database
+  that answers another mode. WAL would need `locking_mode = EXCLUSIVE`; it was not
+  tried, since the pool VFS is made and tested for the rollback journal. A sync is the
+  access handle's `flush()`.
+- **The lock of section 11, confirmed.** While one worker has the pool installed, an
+  `open` in a second worker of the origin fails at once with the browser's
+  `NoModificationAllowedError`. Once the first page closes, the second worker's retried
+  `open` succeeds. After a reload the old worker's handles can outlive it for a moment,
+  so the docs tell a host to retry `open` for a few seconds; in the tests the first
+  attempt after a reload or restart succeeded.
+- **What durability was observed** (headless Chromium from Playwright 1.63, Linux, one
+  machine). The conformance suite passes with faults, 22 cases, each on a new database
+  in OPFS inside a dedicated worker. A log of five events under two leases, with the
+  lease rows, reads back the same after a reload of the page, in a second worker after
+  the first page closed, and after a restart of the browser on the same profile; the
+  next take is then epoch 3. The browser and all its processes killed with SIGKILL
+  while appending one event per transaction, in three rounds (after 50, 200 and 400
+  acknowledged appends), lost no append that had returned `Ok`; the log was whole,
+  `1..=n`, and took the next append. A SIGKILL keeps the operating system's page cache,
+  so this does not show that a commit survives a power cut, and no such claim is made
+  (owner decision 3). Firefox and Safari were not run: only Chromium is installed for
+  Playwright here.
+- **The browser tests.** `tests/browser` is a harness crate outside the package (its own
+  workspace, `publish = false`, not in `include`), a page whose dedicated module worker
+  loads it, and `run.mjs`, which builds it, binds it with `wasm-bindgen` 0.2.130 (the
+  CLI must match), serves it on `http://localhost` and drives it with Playwright in a
+  persistent profile: the four checks above. It exits non-zero on the first failure. A
+  panic in the worker fails the pending call instead of hanging it.
+  `wasm-bindgen-test` was not used: it would need a matching chromedriver, and it
+  cannot reload a page or kill the browser.
+- **CI.** Native clippy, tests and the minimum-Rust build use `--features
+  conformance,sqlite` instead of `--all-features`. The wasm32 clippy and build also run
+  with `--features conformance,browser`, and the minimum-Rust job builds that for
+  wasm32 too. A new `browser` job installs `wasm-bindgen-cli` 0.2.130 and Playwright's
+  Chromium, runs clippy on the harness and runs `node tests/browser/run.mjs`. The fmt
+  job also checks the harness.

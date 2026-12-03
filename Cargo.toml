@@ -11,6 +11,20 @@ keywords = ["rig", "agent", "durable", "llm", "sqlite"]
 categories = ["asynchronous", "database"]
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
+[features]
+# The conformance suite for `Storage` backends, in `rig_durable::conformance`.
+conformance = []
+# A native SQLite `Storage`, `rig_durable::SqliteStorage`, on a bundled SQLite. Native
+# targets only: enabling it on `wasm32` is a compile error.
+sqlite = ["dep:rusqlite"]
+# A browser SQLite `Storage`, `rig_durable::OpfsStorage`, in OPFS through `sqlite-wasm-rs`.
+# `wasm32` only: enabling it on a native target is a compile error.
+browser = ["dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs", "dep:futures-util"]
+
+[package.metadata.docs.rs]
+# Not `all-features`: docs.rs builds for a native target, where `browser` is an error.
+features = ["conformance", "sqlite"]
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -22,5 +36,23 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `bundled` builds SQLite from source, so that CI and users need no system SQLite. The
+# default `ffi-sqlite-wasm-rs` feature is for the browser backend, not this one.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser backend: `rusqlite` on SQLite compiled to Wasm by `sqlite-wasm-rs`, with the
+# OPFS sync-access-handle pool VFS from `sqlite-wasm-vfs`. `rusqlite` 0.43 needs
+# `sqlite-wasm-rs` below 0.7. `sqlite-wasm-rs` must be a direct dependency with its
+# `wasm-bindgen` feature, or linking fails with undefined `rust_sqlite_wasm_host_*`.
+rusqlite = { version = "0.43.0", default-features = false, features = ["ffi-sqlite-wasm-rs"], optional = true }
+sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = ["wasm-bindgen"], optional = true }
+sqlite-wasm-vfs = { version = "0.3.0", default-features = false, features = ["sahpool"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+
 [dev-dependencies]
 futures = { version = "0.3.34", default-features = false, features = ["executor"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3.27.0"

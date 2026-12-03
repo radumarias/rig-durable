@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --check
+      - run: cargo fmt --check --manifest-path tests/browser/Cargo.toml
 
   clippy:
     runs-on: ubuntu-latest
@@ -24,6 +25,11 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+      # `sqlite` is native only and `browser` is wasm32 only, so each target lists its
+      # features instead of using `--all-features`.
+      - run: cargo clippy --all-targets --features conformance,sqlite -- -D warnings
+      - run: cargo clippy --all-targets --features conformance --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --all-targets --features conformance,browser --target wasm32-unknown-unknown -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -32,6 +38,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
+      - run: cargo test --features conformance,sqlite
 
   wasm:
     runs-on: ubuntu-latest
@@ -40,6 +47,9 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --target wasm32-unknown-unknown
+      # Not `--all-features`: `sqlite` is native only.
+      - run: cargo build --target wasm32-unknown-unknown --features conformance
+      - run: cargo build --target wasm32-unknown-unknown --features conformance,browser
 
   msrv:
     runs-on: ubuntu-latest
@@ -48,8 +58,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: "1.97.1"
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +1.97.1 build
+      - run: cargo +1.97.1 build --features conformance,sqlite
+      - run: cargo +1.97.1 build --target wasm32-unknown-unknown --features conformance,browser
+
+  # The OPFS backend in headless Chromium: the conformance suite in a dedicated worker,
+  # a reload, a browser restart, a second worker refused, and SIGKILL while appending.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/browser
+      # The CLI must be the version that tests/browser/Cargo.toml pins for `wasm-bindgen`.
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - working-directory: tests/browser
+        run: |
+          npm install --no-package-lock
+          npx playwright install --with-deps chromium
+      - run: cargo clippy --manifest-path tests/browser/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - run: node tests/browser/run.mjs
 
   publish-dry-run:
     runs-on: ubuntu-latest
