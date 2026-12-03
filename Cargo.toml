@@ -11,6 +11,13 @@ keywords = ["rig", "agent", "durable", "llm", "sqlite"]
 categories = ["asynchronous", "database"]
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
+[features]
+# The conformance suite for `Storage` backends, in `rig_durable::conformance`.
+conformance = []
+
+[package.metadata.docs.rs]
+all-features = true
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

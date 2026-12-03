@@ -6,11 +6,15 @@
 //!
 //! This release holds the core types: the identity types ([`RunId`], [`Seq`],
 //! [`IdempotencyKey`]), the [`Event`]s of a run's log with their encoding and
-//! [`LOG_FORMAT`], the [`Storage`] trait, and [`MemoryStorage`]. The driver arrives in
-//! later releases. The design is in `docs/design.md` in the repository.
+//! [`LOG_FORMAT`], the [`Storage`] trait, and [`MemoryStorage`]. With the `conformance`
+//! feature, the `conformance` module holds the suite that every [`Storage`] backend must
+//! pass. The driver arrives in later releases. The design is in `docs/design.md` in the
+//! repository.
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
 mod event;
 mod id;
 mod memory;

@@ -1251,3 +1251,58 @@ Where the sketches above left a choice open, D-03 took the smallest one:
   commits nothing.
 - **Not in D-03.** The `Clock` trait, `RunError` and `DurableOptions` are D-05's
   (section 2.5).
+
+## 21. Changes made by D-04
+
+D-04 adds the conformance suite that every `Storage` backend runs (sections 11 and 12).
+
+- **Where it lives.** In the crate, as the module `rig_durable::conformance` behind the
+  `conformance` feature, so that D-08's native backend, D-09's browser backend and any
+  backend outside this repo run the same checks from their own tests. It adds no
+  dependency.
+- **Its shape.** `conformance::run(new_storage)` runs `Case::ALL`;
+  `conformance::run_with_faults(new_storage)` adds `Case::FAULTS` for a backend that
+  implements `AppendFaults` (`fail_next_append(AppendFault)`), as `MemoryStorage` does.
+  `new_storage` is a closure returning a future of a new, empty storage; it is called
+  once per case, so an async open (OPFS) fits. Both return a `Report` of passed and
+  failed cases, each failure with what was expected and what the backend did;
+  `Report::assert_ok` panics with all of them. A case never panics itself.
+- **Wasm.** The suite is plain `async` code with no executor, timer, thread or `Send`
+  bound. It runs under `futures::executor::block_on` natively and under
+  `wasm-bindgen-test` in a browser (D-09). Time is always passed in. The one real-time
+  fact it relies on is that the Unix epoch is past: `AppendIgnoresExpiry` appends under
+  a lease that expired at 1 ms, which catches a backend that checks expiry against its
+  own clock.
+- **What it checks.** Appends number a run from 1 and store every field verbatim; load
+  is in seq order (also past seq 9, which a `TEXT` seq would sort wrongly) and `load(after)`
+  is exact for every `after`; runs are separate; an empty append only checks; a wrong
+  `after` gets `Conflict { last }`; the fence is checked before the seq, also with no
+  lease row; a refused multi-event append writes nothing; an append future dropped after
+  any number of polls has written all its events or none (a drop is a crash, section
+  15); expiry is never checked at append; the first take is epoch 1 at `now + ttl`; a
+  live lease excludes other owners with or without `reclaim`, and `Held` names the
+  holder and its expiry; expiry is at `now >= expires_at_ms`, after which the old holder
+  is fenced and cannot renew; the holder retakes its live lease only with `reclaim`, at
+  a new epoch; `renew` sets `now + ttl`, also after expiry while nobody took the lease;
+  a released lease is free at once, also for its last owner without `reclaim`, and a
+  release by a non-holder or for a run without a lease row does nothing; the epoch
+  grows by one at every take across release, re-take and `delete`, so no old fence is
+  accepted again (section 11's frozen worker); `delete` refuses a run whose last event
+  is not `run_finished`, accepts an unknown run and keeps the lease row, under which the
+  run's id starts again at seq 1; `open_runs` lists unfinished runs in `RunId` order and
+  never a run without events. With faults: a fault before commit writes none of a
+  multi-event append, a fault after commit writes all of it.
+- **Rules made explicit.** `open_runs` returns runs in `RunId` order, which is the byte
+  order of the ids (SQLite's `ORDER BY run` with the default `BINARY` collation), and
+  never lists a run with no events; the trait's doc now says so. A backend with
+  transactions should inject `BeforeCommit` after writing the events into the
+  transaction, so that the rollback is what is tested.
+- **The suite is tested.** Its unit tests run it on `MemoryStorage` and on a second,
+  independent reference backend, which pass, and on that reference backend with each of
+  35 seeded bugs (among them a piecewise, non-atomic append, a load in reverse or text
+  order, a lease that ignores its owner, an epoch reset by release or by delete, expiry
+  off by one, a release by anyone, and `open_runs` in write order). A test checks that
+  every bug is caught by the case named for it, and that every case catches at least
+  one bug.
+- **CI.** Clippy (native and wasm32), the tests, the wasm32 build and the minimum-Rust
+  build also run with `--all-features`. Running the suite inside a browser is D-09's.

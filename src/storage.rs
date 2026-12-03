@@ -106,7 +106,8 @@ pub enum StorageError {
 /// Where a run's events and its lease row are kept.
 ///
 /// Storage stores encoded events and does not decode them. Every implementation must
-/// pass the conformance suite. `append` returns `Ok` only once its events are durable.
+/// pass the conformance suite, `rig_durable::conformance` with the `conformance`
+/// feature. `append` returns `Ok` only once its events are durable.
 /// The futures are `Send` on native targets and not on Wasm, as
 /// [`WasmBoxedFuture`](rig_core::wasm_compat::WasmBoxedFuture) is.
 pub trait Storage: WasmCompatSend + WasmCompatSync {
@@ -162,7 +163,8 @@ pub trait Storage: WasmCompatSend + WasmCompatSync {
     /// lease row.
     fn delete<'a>(&'a self, run: &'a RunId) -> BoxFuture<'a, Result<(), StorageError>>;
 
-    /// Runs whose last event is not `run_finished`.
+    /// Runs whose last event is not `run_finished`, in [`RunId`] order (the byte order
+    /// of the ids). A run with no events is not listed.
     fn open_runs(&self) -> BoxFuture<'_, Result<Vec<RunId>, StorageError>>;
 }
 
