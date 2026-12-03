@@ -632,6 +632,7 @@ impl<S: Storage> DurableAgent<S> {
             options: self.options.run.clone(),
             model: model.label(),
             versions: Versions::current(),
+            start: uuid::Uuid::new_v4().simple().to_string(),
         });
         // A run whose first event cannot be recorded is not started: nothing is written.
         writer

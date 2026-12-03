@@ -98,6 +98,7 @@ fn samples() -> Vec<Event> {
             options,
             model: ModelRef::new("default"),
             versions: Versions::current(),
+            start: "0123456789abcdef0123456789abcdef".to_owned(),
         }),
         Event::RunResumed(RunResumed {
             owner: "worker-1".to_owned(),

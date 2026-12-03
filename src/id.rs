@@ -131,7 +131,9 @@ impl fmt::Display for Seq {
 
 /// Given to every tool call, and the same for every attempt of that call.
 ///
-/// Display form: `{run}/{turn}/{index}`. A tool finds it in its
+/// Display form: `{run}/{start}/{turn}/{index}`, at most 183 bytes. `start` is the run's
+/// random start id from its `RunStarted`, so keys are unique across logs that use the
+/// same run id and across a run id started again after `delete`. A tool finds it in its
 /// [`ToolContext`](rig_core::tool::ToolContext) under
 /// [`KEY`](rig_core::tool::ContextValue::KEY), `rig_durable.idempotency_key`.
 ///
@@ -151,13 +153,30 @@ impl fmt::Display for Seq {
 /// call from a frozen worker (design note, section 26; fencing the effect itself is
 /// [issue #25](https://github.com/radumarias/rig-durable/issues/25)).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IdempotencyKey {
     /// The run of the call.
     pub run: RunId,
+    /// The run's start id: 32 lowercase hex digits, from its
+    /// [`RunStarted`](crate::RunStarted).
+    pub start: String,
     /// `AgentRunStep::CallModel.turn` of the reply that made the call.
     pub turn: u32,
     /// Position of the call in the `CallTools` list of one `next_step()`.
     pub index: u32,
+}
+
+impl IdempotencyKey {
+    /// The key of call `index` of the reply of `turn`, in the run `run` started as
+    /// `start`. For tests of tools: the driver gives every call its key.
+    pub fn new(run: RunId, start: impl Into<String>, turn: u32, index: u32) -> Self {
+        Self {
+            run,
+            start: start.into(),
+            turn,
+            index,
+        }
+    }
 }
 
 impl rig_core::tool::ContextValue for IdempotencyKey {
@@ -166,7 +185,11 @@ impl rig_core::tool::ContextValue for IdempotencyKey {
 
 impl fmt::Display for IdempotencyKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}/{}", self.run, self.turn, self.index)
+        write!(
+            f,
+            "{}/{}/{}/{}",
+            self.run, self.start, self.turn, self.index
+        )
     }
 }
 
@@ -204,15 +227,26 @@ mod tests {
 
     #[test]
     fn idempotency_key_round_trips_and_displays() {
-        let key = IdempotencyKey {
-            run: RunId::new("r1").unwrap(),
-            turn: 1,
-            index: 0,
-        };
-        assert_eq!(key.to_string(), "r1/1/0");
+        let start = "0123456789abcdef0123456789abcdef";
+        let key = IdempotencyKey::new(RunId::new("r1").unwrap(), start, 1, 0);
+        assert_eq!(key.to_string(), format!("r1/{start}/1/0"));
         let json = serde_json::to_string(&key).unwrap();
-        assert_eq!(json, r#"{"run":"r1","turn":1,"index":0}"#);
+        assert_eq!(
+            json,
+            format!(r#"{{"run":"r1","start":"{start}","turn":1,"index":0}}"#)
+        );
         assert_eq!(serde_json::from_str::<IdempotencyKey>(&json).unwrap(), key);
+        // A field added by a later version is ignored by this one.
+        let later = format!(r#"{{"run":"r1","start":"{start}","turn":1,"index":0,"x":1}}"#);
+        assert_eq!(serde_json::from_str::<IdempotencyKey>(&later).unwrap(), key);
+        // The longest key.
+        let longest = IdempotencyKey::new(
+            RunId::new("x".repeat(128)).unwrap(),
+            start,
+            u32::MAX,
+            u32::MAX,
+        );
+        assert_eq!(longest.to_string().len(), 128 + 1 + 32 + 1 + 10 + 1 + 10);
 
         let mut context = rig_core::tool::ToolContext::default();
         context.insert(key.clone()).unwrap();

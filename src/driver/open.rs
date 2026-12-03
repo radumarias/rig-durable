@@ -256,6 +256,7 @@ mod tests {
             options: RunOptions::default(),
             model: "default".into(),
             versions: Versions::current(),
+            start: "0123456789abcdef0123456789abcdef".into(),
         })
     }
 

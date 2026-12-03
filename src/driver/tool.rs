@@ -204,11 +204,12 @@ impl<S: Storage> Take<'_, S> {
         // Before the intent: a failure here is not the effect's.
         let mut context = self.context.clone();
         context
-            .insert(IdempotencyKey {
-                run: self.writer.run.clone(),
+            .insert(IdempotencyKey::new(
+                self.writer.run.clone(),
+                self.started.start.clone(),
                 turn,
                 index,
-            })
+            ))
             .map_err(|error| {
                 Stop::run(
                     FailureKind::Other,

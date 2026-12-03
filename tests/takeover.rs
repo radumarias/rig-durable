@@ -791,7 +791,11 @@ fn a_worker_frozen_after_a_safe_intent_repeats_it_only_under_its_key() {
                 _ => None,
             })
             .collect();
-        assert_eq!(keys, vec!["kill/1/0"; 1 + late], "{mode:?}");
+        let Some(Event::RunStarted(started)) = world.events().into_iter().next() else {
+            panic!("the log does not begin with RunStarted")
+        };
+        let key = format!("kill/{}/1/0", started.start);
+        assert_eq!(keys, vec![key; 1 + late], "{mode:?}");
     }
 }
 

@@ -168,7 +168,7 @@ fn check_finished(events: &[Event], response: &rig_agent::run::PromptResponse) {
     assert_eq!(response.output(), ANSWER);
 }
 
-fn check_tools(probe: &Probe) {
+fn check_tools(probe: &Probe, events: &[Event]) {
     let seen = probe.seen();
     assert_eq!(seen.len(), 2);
     assert_eq!(
@@ -179,7 +179,21 @@ fn check_tools(probe: &Probe) {
         (seen[1].tool, &seen[1].args),
         ("append_to_note", &append_args())
     );
-    assert_eq!(probe.keys(), ["r1/1/0", "r1/1/1"]);
+    // The key's start is the one committed in `RunStarted`: 32 lowercase hex digits.
+    let Event::RunStarted(started) = &events[0] else {
+        panic!("the log does not begin with RunStarted")
+    };
+    let start = &started.start;
+    assert_eq!(start.len(), 32);
+    assert!(
+        start
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(
+        probe.keys(),
+        [format!("r1/{start}/1/0"), format!("r1/{start}/1/1")]
+    );
 }
 
 /// After the run, the lease is free: another owner takes it at once.
@@ -212,7 +226,7 @@ fn a_run_with_two_tool_calls_records_section_8() {
         let events = events(&storage, &id).await;
         check_section_8(&events, false);
         check_finished(&events, &response);
-        check_tools(&probe);
+        check_tools(&probe, &events);
         // One append per event: v0 pairs events only to close an intent.
         assert_eq!(storage.appends(), 10);
         assert!(agent.open_runs().await.unwrap().is_empty());
@@ -245,7 +259,7 @@ fn the_same_run_streamed_records_streamed_answers() {
             panic!("the stream does not end with Done")
         };
         check_finished(&events, response);
-        check_tools(&probe);
+        check_tools(&probe, &events);
         assert_eq!(storage.appends(), 10);
         check_lease_free(&storage, &id).await;
 

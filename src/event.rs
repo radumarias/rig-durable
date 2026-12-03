@@ -103,6 +103,13 @@ pub struct RunStarted {
     pub model: ModelRef,
     /// The versions that wrote the run.
     pub versions: Versions,
+    /// The run's start id: 32 lowercase hex digits (a random UUID v4 in its simple
+    /// form), drawn when the run starts. It is part of every [`IdempotencyKey`] of the
+    /// run, so that two logs that use the same run id, or a run id started again after
+    /// `delete`, give different keys.
+    ///
+    /// [`IdempotencyKey`]: crate::IdempotencyKey
+    pub start: String,
 }
 
 /// The versions that wrote a run.

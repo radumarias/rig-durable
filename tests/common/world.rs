@@ -1101,8 +1101,16 @@ impl World {
         if !told && !restart_limit {
             ensure(appends == 1, "`append_to_note` did not run".into())?;
         }
+        let start = match events.first() {
+            Some(Event::RunStarted(started)) => started.start.clone(),
+            _ => return Err("the log does not begin with RunStarted".into()),
+        };
         for seen in &seen {
             let key = seen.key.as_ref().ok_or("a call without a key")?;
+            ensure(
+                key.start == start && key.run == self.id,
+                format!("{} ran under the key {key} of another run", seen.tool),
+            )?;
             let intents = events
                 .iter()
                 .filter(|event| {
@@ -1492,6 +1500,10 @@ pub fn normalize(events: &[Event], strip_failed: bool, outcomes: bool) -> Vec<Va
             other => panic!("an event kind the oracle does not know: {}", other.kind()),
         }
         let mut value = json(&event);
+        // Each run draws its own start id; the oracle checks the keys against it.
+        if let Event::RunStarted(_) = &event {
+            value["start"] = Value::Null;
+        }
         if !outcomes {
             match &event {
                 Event::ModelCallStarted(_) => value["request"] = Value::Null,

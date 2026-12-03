@@ -840,3 +840,65 @@ fn sqlite_runs_are_send() {
     send(&agent.resume(r1(), ToolContext::new()));
     send(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
 }
+
+/// A retried `start` by another worker resumes the run with the start id committed in its
+/// `RunStarted`, not one of its own, so a call run again keeps its key; another input is
+/// still refused.
+#[test]
+fn a_retried_start_keeps_the_committed_start_id() {
+    block_on(async {
+        let storage = MemoryStorage::new();
+        let probe = Probe::default();
+        // Append 5 is the outcome of `search_notes`: it ran, and its outcome is lost.
+        storage.fail_append(5, rig_durable::AppendFault::BeforeCommit);
+        let first = DurableAgent::new(
+            section8_agent(section8_model(), &probe),
+            storage.clone(),
+            DurableOptions::default(),
+        )
+        .unwrap();
+        let stopped = first
+            .start(r1(), RunInput::new(PROMPT), ToolContext::new())
+            .await;
+        assert!(matches!(stopped, Err(RunError::Storage(_))), "{stopped:?}");
+
+        let second = DurableAgent::new(
+            section8_agent(
+                MockCompletionModel::from_turns([MockTurn::text(ANSWER)]),
+                &probe,
+            ),
+            storage.clone(),
+            DurableOptions::default(),
+        )
+        .unwrap();
+        let refused = second
+            .start(r1(), RunInput::new("another prompt"), ToolContext::new())
+            .await;
+        assert!(matches!(refused, Err(RunError::RunIdReused)), "{refused:?}");
+        let response = second
+            .start(r1(), RunInput::new(PROMPT), ToolContext::new())
+            .await
+            .unwrap();
+        assert_eq!(response.output(), ANSWER);
+
+        let events = events(&storage, &r1()).await;
+        let starts: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::RunStarted(started) => Some(&started.start),
+                _ => None,
+            })
+            .collect();
+        let [start] = starts[..] else {
+            panic!("not one RunStarted: {starts:?}")
+        };
+        assert_eq!(
+            probe.keys(),
+            [
+                format!("r1/{start}/1/0"),
+                format!("r1/{start}/1/0"),
+                format!("r1/{start}/1/1"),
+            ]
+        );
+    });
+}

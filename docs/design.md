@@ -243,10 +243,11 @@ pub struct RunId(String);
 pub struct Seq(u64);
 
 /// Given to every tool call, and the same for every attempt of that call.
-/// Display form: "{run}/{turn}/{index}".
+/// Display form: "{run}/{start}/{turn}/{index}" (D-11, section 27).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IdempotencyKey {
     pub run: RunId,
+    pub start: String, // the run's random start id, from its RunStarted (D-11)
     pub turn: u32,  // AgentRunStep::CallModel.turn of the reply that made the call
     pub index: u32, // position of the call in the CallTools list of one next_step()
 }
@@ -290,6 +291,7 @@ pub struct RunStarted {
     pub options: RunOptions,
     pub model: rig_core::completion::ModelRef, // every model call of the run goes to it
     pub versions: Versions,
+    pub start: String, // 32 lowercase hex digits, drawn when the run starts (D-11)
 }
 pub struct Versions {
     pub rig_durable: String,   // this crate's version
@@ -2252,3 +2254,11 @@ design:
   version reads a value that gained a field.
 - **The browser backend** is gated on `wasm32-unknown-unknown` (`target_os = "unknown"`)
   in the code and in `Cargo.toml` alike.
+- **The run's start id (owner finding 9, pending).** `RunStarted.start` is 32 lowercase
+  hex digits, a random UUID v4 drawn when `RunStarted` is built, and every
+  `IdempotencyKey` is `{run}/{start}/{turn}/{index}`. Keys are then unique across logs
+  that use the same run id and across a run id started again after `delete` (section
+  12). A take reads `start` from the committed `RunStarted`, so a retried `start` that
+  finds the run keeps its keys. The crate is unreleased, so log format 1 changed in
+  place: `start` is required. `IdempotencyKey` is `#[non_exhaustive]`, with
+  `IdempotencyKey::new` for tests of tools.
