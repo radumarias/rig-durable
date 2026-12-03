@@ -184,7 +184,7 @@ be recorded as an event, so that replay does not depend on hooks being determini
 ```rust
 pub struct DurableOptions {
     pub owner: Option<String>,    // lease owner id; None: a fresh id per process (section 11)
-    pub reclaim_own_leases: bool, // default false (section 11)
+    pub reclaim_own_leases: bool, // only with a stable `owner`; default false (section 11)
     pub lease_ttl_ms: u64,        // default 30_000
     pub clock: Arc<dyn Clock>,    // default: rig_core::now_ms and wasm_compat::sleep
     pub run: RunOptions,          // copied into each new run's RunStarted (section 4)
@@ -212,7 +212,8 @@ impl<S: Storage> DurableAgent<S> {
         -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend;
     /// Stops a run being driven in this process, cleanly (section 14).
     pub async fn suspend(&self, id: &RunId) -> Result<(), RunError>;
-    /// Ends a run that cannot go on: appends `RunFinished` with `Abandoned`.
+    /// Ends a run that cannot go on: appends `RunFinished` with `Abandoned`. Refuses a
+    /// run this build cannot read (`LogTooNew`), whose log stays untouched.
     pub async fn abandon(&self, id: &RunId, reason: String) -> Result<(), RunError>;
     /// Deletes a finished run's events (section 12).
     pub async fn delete(&self, id: &RunId) -> Result<(), RunError>;
@@ -444,11 +445,18 @@ path answers such a call as cut off and never runs it. Small output limits on on
 models make this a real case. So a streamed and an unstreamed run give different events,
 and replay always feeds an answer through the path it was recorded from.
 
-Without hooks, a tool call that the assembler rejects mid-stream is settled by the run's
-policy (`AgentRun::unhandled_invalid_tool_call()`), as in Rig's own driver. `Ignore`
-drops it from the turn: the recorded `StreamedTurn` does not hold it, and
-`ignore_streamed_invalid_tool_call` changes nothing in the machine, so replay need not
-repeat it. `Fail` ends the run.
+Without hooks, a tool call that the assembler rejects mid-stream is handled as in Rig's
+own driver (rig-agent, `agent/engine.rs`). First, if the stream has ended and the call
+is one the reply was cut off in (`cut_off_calls()`), it is kept with
+`StreamedTurnAssembler::keep_pending_cut_off()` and answered as cut off; without this
+check a cut-off call with a garbled name would fail the run. Otherwise the run's policy
+settles it, read from the public field `RunStarted.spec.unhandled_invalid_tool_call`
+(`AgentRun`'s own accessor is crate-private). `Ignore` drops the call from the turn: the
+recorded `StreamedTurn` does not hold it, and `ignore_streamed_invalid_tool_call` changes
+nothing in the machine, so replay need not repeat it. `Fail` resolves it with
+`resolve_streamed_invalid_tool_call(&partial, &invalid, InvalidToolCallAction::fail())`,
+which ends the run before the model call has an outcome; `finish` then closes the open
+`ModelCallStarted` (section 6).
 
 **Pure work** is not an effect. Building a request with `prepare_request` or asking
 `next_step()` happens in memory and may happen before the previous outcome is durable,
@@ -476,20 +484,30 @@ Every other take of a run goes through `drive`:
 async fn drive(&self, id: &RunId, context: ToolContext) -> Result<PromptResponse, RunError> {
     let _busy = self.busy.enter(id)?;               // RunError::Busy; a drop guard leaves
     let lease = self.acquire(id).await?;            // section 11; renewed while driving
+    let result = self.drive_leased(&lease, id, &context).await;
+    self.release(&lease).await;                     // on every return path, host errors too
+    result
+}
+
+async fn drive_leased(&self, lease: &Lease, id: &RunId, context: &ToolContext)
+    -> Result<PromptResponse, RunError>
+{
     let mut raw = self.storage.load(id, Seq::ZERO).await?;
     if let Some(done) = finished(&raw)? { return done; } // decodes RunFinished only
-    self.append_resumed(&lease, &mut raw).await?;   // RunResumed, before decoding; pushed onto raw
-    if restarts_in_a_row(&raw) >= restart_limit(&raw)? { // kinds, and RunStarted only
-        return self.finish_at_restart_limit(&lease, &raw).await;
+    check_formats(&raw)?;                           // RunError::LogTooNew; decodes nothing
+    let start = decode_run_started(&raw)?;          // upcast if older
+    self.check_model(&start.model)?;                // RunError::ModelChanged
+    // Nothing is written before this point, so a refused log is left untouched.
+    self.append_resumed(lease, &mut raw).await?;    // RunResumed, pushed onto raw
+    if restarts_in_a_row(&raw) >= start.options.restart_limit { // from event kinds
+        return self.finish(lease, &raw, Err(RunFailure::restart_limit())).await;
     }
     let mut log = Log::decode(raw)?;                // upcast, check invariants
-    let start = log.run_started()?;
-    self.check_model(&start.model)?;                // RunError::ModelChanged
     let history = start.history.iter().cloned().map(Arc::new).collect();
     let mut run = AgentRun::from_spec(&start.spec, start.prompt.clone(), Some(history));
-    match self.steps(&mut log, &mut run, &context).await {
-        Ok(response) => self.finish(&mut log, Ok(response)).await,
-        Err(Stop::Run(failure)) => self.finish(&mut log, Err(failure)).await,
+    match self.steps(&mut log, &mut run, context).await {
+        Ok(response) => self.finish(lease, &log, Ok(response)).await,
+        Err(Stop::Run(failure)) => self.finish(lease, &log, Err(failure)).await,
         Err(Stop::Host(error)) => Err(error),       // no RunFinished: the run stays open
     }
 }
@@ -529,9 +547,14 @@ history that `MaxTurns` and `Cancelled` carry. Every error the machine returns, 
 or `answer`, ends the run with `RunFinished { Err }`, and every later resume returns
 that. So does an error building a request (`prepare_request`, or the retrieval for
 retrieved tools), and a fatal tool dispatch error (section 7), as in Rig's own driver.
-Only errors about the host return without `RunFinished`: storage errors, a lost lease,
-a divergence, `ModelChanged`, `Busy` and an unknown Rig step. The run stays open, and
-the host can resume it once the cause is fixed, or abandon it.
+`finish` first closes any open intent, in the same transaction as `RunFinished`: a model
+call with `ModelCallInterrupted`, a tool call with
+`ToolCallInterrupted { answer: Some(interrupted result) }`. That covers a run that fails
+while a streamed reply is read, and a run stopped at the restart limit. Only errors about
+the host return without `RunFinished`: storage errors, a lost lease, a divergence,
+`Incompatible`, `LogTooNew`, `ModelChanged`, `Busy` and an unknown Rig step. The run
+stays open, and the host can resume it once the cause is fixed, or abandon it. `drive`
+releases the lease on every return path.
 
 `model_step` for turn `t`:
 
@@ -569,21 +592,31 @@ divergence). The history check is what makes promise 3 hold: `AgentRun` writes m
 of its own (feedback on malformed calls, "not executed" results, closures), and a Rig
 version that writes them differently is caught at the next model call. `RunResumed` and
 `RunSuspended` events between steps are skipped. Events left over after `Done` are also
-a divergence. On a divergence the driver appends nothing and returns
-`RunError::Divergence { seq, expected, found }`. The host can then leave the run or
+a divergence. On a divergence the driver appends nothing more (the take's `RunResumed`
+is already written) and returns `RunError::Divergence { seq, expected, found }`. The host can then leave the run or
 abandon it. A divergence means the log is damaged, or the run was written by a version
 of Rig or of this crate whose machine behaves differently (section 13).
 
-**Crash loops.** Every take through `drive` appends `RunResumed` before it decodes the
-log. The restarts in a row are the `RunResumed` events since the last `RunStarted`,
-`ModelCallFinished` or `ToolCallFinished`, not counting a `RunResumed` that directly
-follows a `RunSuspended`. They are counted from the stored event kinds alone, so a crash
-anywhere counts, also one while the log is decoded or before any intent is written. When
-they reach `restart_limit`, the run ends instead of running again: any open intent is
-closed as interrupted and `RunFinished { Err(RestartLimit) }` is appended, in one
-transaction. A committed outcome starts the count over, as in Pi Durable (README,
-"Failures and Recovery"). A model call that was interrupted is sent again at once and
-counts only as a restart, not against `model_retry`.
+**Crash loops.** Every take through `drive` that passes the format and model checks
+appends `RunResumed` before it decodes the rest of the log. The restarts in a row are the
+`RunResumed` events since the last `RunStarted`, `ModelCallFinished` or
+`ToolCallFinished`, not counting a `RunResumed` that directly follows a `RunSuspended`.
+They are counted from the stored event kinds, so a crash anywhere after the checks
+counts, also one while the log is decoded or before any intent is written. A crash while
+`RunStarted` itself is decoded is not counted; that is one small struct every build must
+read anyway. When the restarts reach `restart_limit`, the run ends instead of running
+again: `finish` closes any open intent and appends `RunFinished { Err(RestartLimit) }`,
+in one transaction. A committed outcome starts the count over, as in Pi Durable (README,
+"Failures and Recovery"). A `ToolCallInterrupted { answer: Some(..) }` answers a call too
+but does not start the count over: on purpose, only an effect that returned does, which
+keeps the count a matter of event kinds. A model call that was interrupted is sent again
+at once and counts only as a restart, not against `model_retry`.
+
+A take that stops with a divergence or as `Incompatible` has written its `RunResumed`,
+so it counts: a host that keeps retrying such a run ends it with `RestartLimit` after
+`restart_limit` tries. A take refused as `LogTooNew` or `ModelChanged` writes nothing and
+does not count, so a host that opens before its on-device model is registered does not
+use up the run's restarts.
 
 **What is not replayed.** A finished run is never replayed; its `RunFinished` is the
 answer. A run is never replayed from a saved `AgentRun`: Rig refuses a saved run of
@@ -624,6 +657,11 @@ Rig's own driver maps it (rig-agent, `agent/engine.rs`):
 | `HandlerUnavailable`, `Divergence` | `Fatal(report)` | ends, `ToolDispatch` |
 | `Cancelled` | `Fatal(report)` | ends, `Cancelled` |
 | any other | `Returned(ToolResult::failed(report.into()))` | goes on; the model sees a failure |
+
+So two missing-tool cases differ, as they do in Rig's own driver: a tool missing from the
+turn's catalog is answered "unavailable" and the run goes on, while a tool in the catalog
+whose handler is missing from the handler table fails at dispatch with
+`HandlerUnavailable`, which ends the run.
 
 A tool that returns a failed `ToolResult` is not a crash either: it is recorded as
 `Returned` and the model sees it, as in a run without rig-durable. What a tool publishes
@@ -700,15 +738,16 @@ the operating system kills the app. The log on disk:
 
 The app restarts. It asks `open_runs()`, finds `r1`, and calls `resume(r1, context)`:
 
-1. `acquire(r1)` takes the lease. With a fresh owner id per process, the default, it
-   waits until the dead process's lease expires (at most `ttl`, 30 s). A browser app
-   whose OPFS database admits one tab can set `reclaim_own_leases` and takes the lease
-   back at once (section 11). Either way the epoch goes up by one.
-2. `load(r1, Seq::ZERO)` returns events 1 to 8. No `RunFinished`. The driver appends
-   `RunResumed { owner, epoch }` as event 9. Restarts in a row: one (event 9; the last
-   outcome is event 7). The limit is 5.
-3. The log is decoded and `AgentRun::from_spec` builds the machine from event 1. The
-   run's model `default` is still registered.
+1. `acquire(r1)` takes the lease. With a fresh owner id per process, the default, the
+   restarted app has a new id and waits until the dead process's lease expires (at most
+   `ttl`, 30 s). A browser app whose OPFS database admits one tab can use a stable id
+   with `reclaim_own_leases` and takes the lease back at once (section 11). Either way
+   the epoch goes up by one.
+2. `load(r1, Seq::ZERO)` returns events 1 to 8. No `RunFinished`, every event's format
+   is one this build reads, and the run's model `default` is still registered. The
+   driver appends `RunResumed { owner, epoch }` as event 9. Restarts in a row: one
+   (event 9; the last outcome is event 7). The limit is 5.
+3. The log is decoded and `AgentRun::from_spec` builds the machine from event 1.
 4. `next_step()` returns `CallModel { turn: 1 }`. The log holds attempt 1 of turn 1,
    `Answered` (events 2, 3), and its request's history matches the machine's. The
    driver calls `advertise_tools`, `set_previous_model` and `model_response` with the
@@ -821,20 +860,25 @@ inference in the same thread or a slow fsync, delays renewal, and the lease may 
 That is safe: expiry is not checked at append, so the worker goes on until another one
 takes the run, and from then on it is fenced.
 
-**Owner ids.** By default each process uses a fresh random owner id. A lease then
-excludes every other process, including a second copy of the app, and after a crash the
-restarted app waits out the dead process's lease, at most `ttl`, before it resumes. A
-host that knows no other process can use the database may give a stable owner id per
-installation and set `reclaim_own_leases`: after a crash, the restarted app takes its
-own lease back at once, with a new epoch that fences anything the old process might
-still write. That knowledge must come from a lock. In a browser it comes from the OPFS
-database itself, where the sync-access-handle VFS lets only one worker open the database
-(D-09 confirms it), or from a Web Lock, as Pi Durable advises for IndexedDB. Natively it
-comes from SQLite's `locking_mode = EXCLUSIVE` or a lock file. Without such a lock, two
-processes with one id would take the run from each other at every step: promise 2 would
-still hold, but each in-flight `Unsafe` call would be answered "interrupted". Inside one
-process, `DurableAgent` keeps the set of runs it is driving, with a drop guard, and
-answers a second `resume` of the same run with `RunError::Busy`.
+**Owner ids.** By default (`DurableOptions::owner: None`) each process uses a fresh
+random owner id, and the driver always passes `reclaim = true`. That is always safe: no
+other process has the id, and inside the process the set of runs being driven, kept with
+a drop guard, answers a second `resume` of the same run with `RunError::Busy`. So a run
+whose future was dropped can be resumed in the same process at once, and a lease
+excludes every other process, including a second copy of the app. After a crash the
+restarted process has a new id and waits out the dead process's lease, at most `ttl`,
+before it resumes.
+
+A host may instead give a stable owner id, for example one per installation. It then
+sets `reclaim_own_leases` only if it knows no other process can use the database: after a
+crash, the restarted app takes its own lease back at once, with a new epoch that fences
+anything the old process might still write. That knowledge must come from a lock. In a
+browser it comes from the OPFS database itself, where the sync-access-handle VFS lets
+only one worker open the database (D-09 confirms it), or from a Web Lock, as Pi Durable
+advises for IndexedDB. Natively it comes from SQLite's `locking_mode = EXCLUSIVE` or a
+lock file. Without such a lock, two processes with one id would take the run from each
+other at every step: promise 2 would still hold, but each in-flight `Unsafe` call would be
+answered "interrupted".
 
 **Why leases do not carry promise 2.** Promise 2 rests on the commit rule and on never
 running an `Unsafe` call again, not on lease timing. Take worker A, frozen by the
@@ -876,7 +920,7 @@ pub trait Storage: WasmCompatSend + WasmCompatSync {
     /// Ends the lease; keeps the row and its epoch.
     fn release<'a>(&'a self, lease: &'a Lease) -> BoxFuture<'a, Result<(), StorageError>>;
     /// Deletes the events of a run whose last event is `run_finished`, and refuses any
-    /// other run with `NotFinished`. Keeps its lease row.
+    /// other run with `NotFinished`. Ok for an unknown run. Keeps its lease row.
     fn delete<'a>(&'a self, run: &'a RunId) -> BoxFuture<'a, Result<(), StorageError>>;
     /// Runs whose last event is not `run_finished`.
     fn open_runs(&self) -> BoxFuture<'_, Result<Vec<RunId>, StorageError>>;
@@ -926,7 +970,8 @@ treats storage errors the same way (README, "Errors", rule 1).
 The log holds prompts, note text and tool results in plain text, as Rig's own saved runs
 do. It stays on the device and is never synced. Protecting the database file at rest is
 the host's job, and so is deciding when a finished run is deleted, for example when its
-chat is deleted. Inbound `ToolContext` values, which may hold credentials, are never
+chat is deleted. A `RunId` finds its run only until then: a `start` with the id of a
+deleted run starts a new run from the beginning. Inbound `ToolContext` values, which may hold credentials, are never
 recorded.
 
 ## 13. Log versioning
@@ -941,7 +986,7 @@ refuse unknown event kinds and unknown fields in these structs. On reading an ev
 |---|---|
 | equal to `LOG_FORMAT` | decode |
 | older | decode with that format's structs, then upcast in memory, one version at a time, to the current structs |
-| newer | refuse the run (`RunError::LogTooNew`) and leave it untouched |
+| newer | refuse the run (`RunError::LogTooNew`) before writing anything, and leave it untouched; `abandon` refuses it too |
 
 Stored events are never rewritten. A run refused as too new stays as it is, so a newer
 build can still read it. This is Pi Durable's rule for documents and tasks (spec 3.6 and
@@ -1154,3 +1199,18 @@ The note was reviewed once by the advisor before merge. Each point and what was 
 | 32 | `RunIdReused` checks only the prompt; `stream` on replay; nothing reads `published` | Fixed: prompt and history compared; `Progress::Replayed`; `published` is not recorded (sections 2.5, 7) |
 
 No point was declined.
+
+**Second review.** The advisor checked the revised note and found blocking points 1 to 4
+resolved. Its further points:
+
+| # | Point | Done |
+|---|---|---|
+| 2a | `AgentRun::unhandled_invalid_tool_call()` is crate-private | Fixed: the policy is read from `RunStarted.spec.unhandled_invalid_tool_call` (section 5) |
+| 2b | `Fail` mid-stream ends the run with a `ModelCallStarted` still open | Fixed: `finish` closes any open intent in the same transaction (sections 5, 6) |
+| 2c | A cut-off call must be kept with `keep_pending_cut_off()` before the invalid-call policy | Fixed (section 5) |
+| 5 | Blocking. `RunResumed` was appended before the format and model checks: a too-new log was written to, and host errors used up restarts | Fixed: formats checked and the model bound before anything is written; divergence and `Incompatible` takes count, `LogTooNew` and `ModelChanged` do not; the "appends nothing" sentence corrected (section 6) |
+| 6 | At the restart limit an open tool intent must close with `answer: Some` | Fixed: `finish` closes it with the interrupted result (section 6) |
+| 7 | A dropped run future leaves its lease held, so the same process waits a full `ttl` | Fixed: `drive` releases on every return path; with a fresh per-process id the driver always reclaims its own lease; `reclaim_own_leases` only matters with a stable id (sections 2.5, 6, 11) |
+| 8 | Missing from the catalog and missing handler differ | Stated (section 7) |
+| 9 | `delete` of an unknown run; a deleted id started again; `abandon` on a too-new log | Stated: Ok; the run starts anew; `abandon` refuses `LogTooNew` (sections 2.5, 12, 13) |
+| 10 | `ToolCallInterrupted { answer: Some }` does not reset the restart count | Stated as deliberate (section 6) |
