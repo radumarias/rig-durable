@@ -65,8 +65,8 @@ and the design in [docs/design.md](docs/design.md).
 ## Status
 
 Pre-release. `DurableAgent` records and drives runs, and resumes a run that a crash or a
-`suspend` stopped. Leases are not renewed yet while a run is driven, so a step that
-outlasts the lease lets a second worker take the run over. See [TASKS.md](TASKS.md) for
+`suspend` stopped. A worker renews its run's lease while it drives the run, and a second
+worker takes the run over only once the lease has lapsed. See [TASKS.md](TASKS.md) for
 the plan.
 
 ## Where the log is kept

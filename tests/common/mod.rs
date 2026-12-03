@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod duel;
 pub mod world;
 
 use std::future::Future;
@@ -15,16 +16,19 @@ use rig_agent::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
 use rig_agent::{Agent, AgentBuilder};
 use rig_core::completion::{AssistantContent, ToolAnnotations};
 use rig_core::message::{ToolCall, ToolFunction, ToolName};
-use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
+use rig_core::tool::{ContextValue, Tool, ToolContext, ToolExecutionError};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_durable::{Clock, Event, IdempotencyKey, MemoryStorage, Seq, Storage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The prompt of section 8.
 pub const PROMPT: &str = "Find my notes on Lisbon and add a link to them in Trip plan";
 /// The final answer of section 8.
 pub const ANSWER: &str = "I added a link to your two Lisbon notes in Trip plan.";
+
+/// The wait between renewals of a lease of the default TTL: a third of 30 s.
+pub const DEFAULT_RENEWAL_MS: u64 = 10_000;
 
 /// A clock that moves only when slept on: `sleep` advances it at once.
 #[derive(Debug, Default)]
@@ -47,6 +51,16 @@ impl TestClock {
         self.slept.lock().unwrap().clone()
     }
 
+    /// Every sleep so far but the waits between renewals of a lease of the default TTL,
+    /// which a take sleeps whenever it is polled while pending: the backoffs and the
+    /// waits for a held lease.
+    pub fn waits(&self) -> Vec<u64> {
+        self.slept()
+            .into_iter()
+            .filter(|ms| *ms != DEFAULT_RENEWAL_MS)
+            .collect()
+    }
+
     /// The time now.
     pub fn now(&self) -> u64 {
         self.now.load(Ordering::SeqCst)
@@ -65,9 +79,25 @@ impl Clock for TestClock {
     }
 }
 
+/// The process a tool call ran in, put in the tool context by the test's host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker(pub usize);
+
+impl ContextValue for Worker {
+    const KEY: &'static str = "test.worker";
+}
+
+/// Told of each tool's effect, with its process and key: the kill world's journal.
+pub trait Witness: Send + Sync {
+    /// `tool` took effect in `process` under `key`.
+    fn ran(&self, process: Option<usize>, tool: &'static str, key: Option<IdempotencyKey>);
+}
+
 /// One tool call, as the tool saw it.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    /// The process it ran in, when the host said.
+    pub process: Option<usize>,
     /// The tool's name.
     pub tool: &'static str,
     /// The arguments it was called with.
@@ -103,16 +133,31 @@ pub struct Probe {
     storage: Option<MemoryStorage>,
     /// Whether a tool yields once after it recorded its call, its effect.
     yields: bool,
+    /// Told of each effect, in the order of everything it is told.
+    witness: Option<Arc<dyn Witness>>,
+    /// How long a tool goes on after its effect, on this clock.
+    delay: Option<(Arc<dyn Clock>, u64)>,
 }
 
 impl Probe {
     /// A probe whose tools also read the run's last stored event when called.
     pub fn looking_in(storage: &MemoryStorage) -> Self {
         Self {
-            seen: Arc::default(),
             storage: Some(storage.clone()),
-            yields: false,
+            ..Self::default()
         }
+    }
+
+    /// The same probe, telling `witness` of each effect.
+    pub fn witnessed(mut self, witness: Arc<dyn Witness>) -> Self {
+        self.witness = Some(witness);
+        self
+    }
+
+    /// The same probe, whose tools go on for `ms` on `clock` after their effect.
+    pub fn slowed(mut self, clock: Arc<dyn Clock>, ms: u64) -> Self {
+        self.delay = Some((clock, ms));
+        self
     }
 
     /// A probe whose tools yield once after their effect, so that a test can drop a
@@ -144,6 +189,10 @@ impl Probe {
 
     async fn record(&self, tool: &'static str, args: Value, context: &ToolContext) {
         let key = context.get::<IdempotencyKey>().unwrap();
+        let process = context.get::<Worker>().unwrap().map(|worker| worker.0);
+        if let Some(witness) = &self.witness {
+            witness.ran(process, tool, key.clone());
+        }
         let mut last_event = None;
         if let (Some(storage), Some(key)) = (&self.storage, &key) {
             let stored = storage.load(&key.run, Seq::ZERO).await.unwrap();
@@ -152,6 +201,7 @@ impl Probe {
                 .map(|event| (event.seq, event.decode().unwrap()));
         }
         self.seen.lock().unwrap().push(Seen {
+            process,
             tool,
             args,
             key,
@@ -159,6 +209,9 @@ impl Probe {
         });
         if self.yields {
             YieldNow::default().await;
+        }
+        if let Some((clock, ms)) = &self.delay {
+            clock.sleep(*ms).await;
         }
     }
 }

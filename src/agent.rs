@@ -4,6 +4,7 @@
 mod runs;
 
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -23,7 +24,9 @@ use crate::clock::{Clock, SystemClock};
 use crate::driver::open::{
     Found, check_formats, classify, close_open, decode, end_unreplayed, restarts_in_a_row,
 };
-use crate::driver::{CommitError, Log, Take, Waited, Watch, Writer, append};
+use crate::driver::{
+    CommitError, Log, Take, Waited, Watch, Writer, append, renewal_interval, renewed,
+};
 use crate::error::{BuildError, RunError, failure};
 use crate::event::{Event, FailureKind, RunOptions, RunResumed, RunStarted, Versions, kind};
 use crate::id::{RunId, Seq};
@@ -39,12 +42,14 @@ pub struct DurableOptions {
     /// after a crash. Set it only when a lock ensures that no other process uses the
     /// storage under the same owner id.
     pub reclaim_own_leases: bool,
-    /// How long a lease lasts before a waiting worker may take the run over.
+    /// How long a lease lasts before a waiting worker may take the run over. A take
+    /// renews its lease every third of this while it drives the run, so a step, a
+    /// backoff or a suspend grace may last longer; a worker frozen or blocked for more
+    /// than two thirds of it may be taken over (design note, section 26).
     pub lease_ttl_ms: u64,
     /// How long a running tool call may go on after [`DurableAgent::suspend`] before it
-    /// is dropped. Not recorded: it is the host's policy. Until leases are renewed
-    /// while a run is driven, keep it below `lease_ttl_ms`, or a waiting worker may
-    /// take the run over meanwhile; this worker is then fenced and writes nothing more.
+    /// is dropped. Not recorded: it is the host's policy. The lease is renewed through
+    /// it, so it may be longer than `lease_ttl_ms`.
     pub suspend_grace_ms: u64,
     /// The time and timers.
     pub clock: Arc<dyn Clock>,
@@ -265,7 +270,9 @@ impl<S: Storage> DurableAgent<S> {
     /// [`start`](Self::start) with the model calls streamed: the items of each reply as
     /// they arrive, and each event as it is committed. The stream ends with
     /// [`Progress::Done`] or with the error `start` would return. Dropping it drops the
-    /// run at that point, as a crash would.
+    /// run at that point, as a crash would. The run, and the renewal of its lease, move
+    /// only while the stream is polled: a stream left unpolled for more than two thirds
+    /// of `lease_ttl_ms` is a frozen worker, and another worker may take the run over.
     pub fn stream(
         &self,
         id: RunId,
@@ -299,7 +306,10 @@ impl<S: Storage> DurableAgent<S> {
     /// another version wrote it; the run stays open, and the host may abandon it.
     ///
     /// While another worker holds the run's lease, this waits on the clock until the
-    /// lease expires or is released.
+    /// lease expires or is released; a worker that drives the run renews it, so this
+    /// waits while it does. Once taken, the lease is renewed every third of
+    /// `lease_ttl_ms` while this drives the run. If another worker takes it over
+    /// meanwhile, this stops with [`RunError::LeaseLost`] (design note, section 26).
     pub async fn resume(
         &self,
         id: &RunId,
@@ -311,7 +321,7 @@ impl<S: Storage> DurableAgent<S> {
     /// [`resume`](Self::resume) with the live model calls streamed, as
     /// [`stream`](Self::stream) streams them. The steps replayed from the log are not
     /// streamed: [`Progress::Replayed`] comes first and names the last event already in
-    /// the log.
+    /// the log. As with `stream`, the lease is renewed only while the stream is polled.
     pub fn resume_stream(
         &self,
         id: RunId,
@@ -371,25 +381,26 @@ impl<S: Storage> DurableAgent<S> {
             return Ok(());
         }
         let lease = self.acquire(id, &watch).await?;
-        let result = async {
-            // Again under the lease: the run may have finished meanwhile.
-            let raw = self.storage.load(id, Seq::ZERO).await?;
-            if !abandonable(&raw)? {
-                return Ok(());
-            }
-            end_unreplayed(
-                &self.storage,
-                &*self.options.clock,
-                id,
-                &lease.fence,
-                raw.last().map_or(Seq::ZERO, |event| event.seq),
-                close_open(&raw),
-                failure(FailureKind::Abandoned, reason),
-                None,
-            )
-            .await
-        }
-        .await;
+        let result = self
+            .renewed(&lease, async {
+                // Again under the lease: the run may have finished meanwhile.
+                let raw = self.storage.load(id, Seq::ZERO).await?;
+                if !abandonable(&raw)? {
+                    return Ok(());
+                }
+                end_unreplayed(
+                    &self.storage,
+                    &*self.options.clock,
+                    id,
+                    &lease.fence,
+                    raw.last().map_or(Seq::ZERO, |event| event.seq),
+                    close_open(&raw),
+                    failure(FailureKind::Abandoned, reason),
+                    None,
+                )
+                .await
+            })
+            .await;
         // On every return path; a release that fails leaves the lease to expire.
         let _ = self.storage.release(&lease).await;
         result
@@ -494,8 +505,8 @@ impl<S: Storage> DurableAgent<S> {
 
     /// One take of run `id`, new or resumed (design note, section 6): the busy set, a
     /// look at the log without the lease, the lease, a second look under it, and the
-    /// steps. The lease is released on every return path, and the busy guard dropped
-    /// after it.
+    /// steps. The lease is renewed beside the whole take and released on every return
+    /// path, after the renewal stopped; the busy guard is dropped last.
     async fn drive(
         &self,
         id: RunId,
@@ -513,7 +524,9 @@ impl<S: Storage> DurableAgent<S> {
             return *result;
         }
         let lease = self.acquire(&id, &watch).await?;
-        let result = self.take(&lease, begin, context, watch, progress).await;
+        let result = self
+            .renewed(&lease, self.take(&lease, begin, context, watch, progress))
+            .await;
         // On every return path; a release that fails leaves the lease to expire.
         let _ = self.storage.release(&lease).await;
         drop(busy);
@@ -728,8 +741,24 @@ impl<S: Storage> DurableAgent<S> {
         }
     }
 
-    /// Takes the run's lease, waiting on the clock while another owner holds it. A
-    /// `suspend` ends the wait.
+    /// Runs `work` under `lease`, renewing it beside `work` (design note, section 26).
+    async fn renewed<T>(
+        &self,
+        lease: &Lease,
+        work: impl Future<Output = Result<T, RunError>>,
+    ) -> Result<T, RunError> {
+        renewed(
+            &self.storage,
+            &*self.options.clock,
+            lease,
+            self.options.lease_ttl_ms,
+            work,
+        )
+        .await
+    }
+
+    /// Takes the run's lease, waiting on the clock while another owner holds it, and
+    /// asking again at least every third of the TTL. A `suspend` ends the wait.
     async fn acquire(&self, id: &RunId, watch: &Watch) -> Result<Lease, RunError> {
         loop {
             let now = self.options.clock.now_ms();
@@ -746,10 +775,13 @@ impl<S: Storage> DurableAgent<S> {
             {
                 Acquired::Taken(lease) => return Ok(lease),
                 Acquired::Held { expires_at_ms, .. } => {
-                    let wait = self
-                        .options
-                        .clock
-                        .sleep(expires_at_ms.saturating_sub(now).max(1));
+                    // Not past the expiry, and not so long that a release goes unseen
+                    // for a whole TTL.
+                    let wait = expires_at_ms
+                        .saturating_sub(now)
+                        .min(renewal_interval(self.options.lease_ttl_ms))
+                        .max(1);
+                    let wait = self.options.clock.sleep(wait);
                     if let Waited::Suspended = watch.run(wait, false).await {
                         return Err(RunError::Suspended);
                     }

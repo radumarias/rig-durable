@@ -12,6 +12,14 @@
 //! [`World::check`] is the oracle: a run that ended is compared with an unbroken run,
 //! or, when a call to a tool not safe to repeat was cut off, with an unbroken run in
 //! which the model was told so ([`References`]).
+//!
+//! Every storage call that reaches the storage and every tool's effect is written, in
+//! the order they happen, to the world's [`Journal`], with the process that made it, so
+//! that a test with two workers can tell who did what, and when.
+//!
+//! A world made by [`World::ticking`] runs on a [`TickClock`], which moves only when the
+//! test moves it, for the duels of two workers in `common::duel` (design note,
+//! section 26).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,10 +48,12 @@ use rig_durable::{
     InjectedFault, Lease, MemoryStorage, NewEvent, Progress, RunError, RunId, RunInput, RunOptions,
     Seq, Storage, StorageError, StoredEvent,
 };
+use rig_durable::{IdempotencyKey, RetryPolicy};
 use serde_json::{Value, json};
 
 use super::{
-    ANSWER, AppendToNote, PROMPT, Probe, SearchNotes, YieldNow, append_args, call, search_args,
+    ANSWER, AppendToNote, PROMPT, Probe, SearchNotes, Witness, Worker, YieldNow, append_args, call,
+    search_args,
 };
 
 /// The answer of a model told that `append_to_note` may not have taken effect.
@@ -70,6 +80,8 @@ pub struct Responder {
     shape: Shape,
     flaky: bool,
     sent: Arc<Mutex<Sent>>,
+    /// How long a reply takes to open, on this clock.
+    delay: Option<(Arc<dyn Clock>, u64)>,
 }
 
 #[derive(Default)]
@@ -168,8 +180,12 @@ impl Transport<MockScript> for Responder {
             .reply(&request, exchange.mode)
             .transport
             .send(request, exchange);
+        let delay = self.delay.as_ref().map(|(clock, ms)| clock.sleep(*ms));
         Opening::new(async move {
             YieldNow::default().await;
+            if let Some(delay) = delay {
+                delay.await;
+            }
             let opened = opening.await?;
             Ok(opened.map_frames(|frames| {
                 frames.then(|frame| async move {
@@ -201,14 +217,149 @@ impl Clock for KillClock {
     }
 }
 
+/// A clock that moves only when the test moves it, one tick at a time: a sleep ends at
+/// the first poll once the time has reached its end. Clones share the time; a clock
+/// made by [`ahead_by`](Self::ahead_by) reads it later by a fixed amount, as the clock
+/// of another machine might.
+#[derive(Clone, Debug)]
+pub struct TickClock {
+    now: Arc<AtomicU64>,
+    ahead: u64,
+}
+
+impl Default for TickClock {
+    fn default() -> Self {
+        Self {
+            now: Arc::new(AtomicU64::new(1_000)),
+            ahead: 0,
+        }
+    }
+}
+
+impl TickClock {
+    /// Moves the shared time on by one.
+    pub fn tick(&self) {
+        self.now.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The shared time, without this clock's lead.
+    pub fn shared(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    /// A clock on the same time that reads `ms` later.
+    pub fn ahead_by(&self, ms: u64) -> Self {
+        Self {
+            now: self.now.clone(),
+            ahead: self.ahead + ms,
+        }
+    }
+}
+
+impl Clock for TickClock {
+    fn now_ms(&self) -> u64 {
+        self.shared() + self.ahead
+    }
+
+    fn sleep(&self, ms: u64) -> WasmBoxedFuture<'static, ()> {
+        let (now, end) = (self.now.clone(), self.shared() + ms);
+        Box::pin(futures::future::poll_fn(move |_| {
+            if now.load(Ordering::SeqCst) >= end {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+/// What the storage answered an append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answered {
+    /// Committed.
+    Accepted,
+    /// Refused: the lease row holds another fence.
+    Fenced,
+    /// Refused or failed otherwise.
+    Failed(String),
+}
+
+/// One storage call or tool effect, as the journal holds it.
+#[derive(Clone, Debug)]
+pub enum Did {
+    /// `acquire`, with the `now` the caller passed and the answer.
+    Acquire {
+        owner: String,
+        now: u64,
+        reclaim: bool,
+        answer: Acquired,
+    },
+    /// `renew` of the lease with `fence`, with the `now` passed: the new expiry, or
+    /// `None` when another fence holds the row.
+    Renew {
+        fence: Fence,
+        now: u64,
+        answer: Option<u64>,
+    },
+    /// `release` of `fence`.
+    Release { fence: Fence },
+    /// `append` under `fence`, with its events.
+    Append {
+        fence: Fence,
+        events: Vec<Event>,
+        answer: Answered,
+    },
+    /// A tool's effect, with its key.
+    Ran {
+        tool: &'static str,
+        key: Option<IdempotencyKey>,
+    },
+}
+
+/// One entry of the journal: what was done, by which process.
+#[derive(Clone, Debug)]
+pub struct Record {
+    /// The process, by [`Process::index`]; `None` for a tool run whose host did not
+    /// say.
+    pub process: Option<usize>,
+    /// What it did.
+    pub did: Did,
+}
+
+/// Every storage call that reached the storage and every tool effect, in the order they
+/// happened. The storage does each call in one poll, and the journal is written in that
+/// poll, so its order is the order the storage saw. Clones share it.
+#[derive(Clone, Debug, Default)]
+pub struct Journal(Arc<Mutex<Vec<Record>>>);
+
+impl Journal {
+    fn push(&self, process: Option<usize>, did: Did) {
+        self.0.lock().unwrap().push(Record { process, did });
+    }
+
+    /// Everything so far.
+    pub fn records(&self) -> Vec<Record> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Witness for Journal {
+    fn ran(&self, process: Option<usize>, tool: &'static str, key: Option<IdempotencyKey>) {
+        self.push(process, Did::Ran { tool, key });
+    }
+}
+
 /// One process's handle on the shared storage. It yields before each call and after
 /// each append, and is dead from its first injected fault on: every later call fails,
-/// as in a process that crashed, so its lease is not released and expires.
+/// as in a process that crashed, so its lease is not released and expires. What reaches
+/// the storage is written to the journal.
 #[derive(Clone)]
 pub struct Node {
     storage: MemoryStorage,
     dead: Arc<AtomicBool>,
     calls: Arc<Calls>,
+    process: usize,
+    journal: Journal,
 }
 
 /// What a [`Node`] is doing and what it was answered, for [`Process::take`].
@@ -253,7 +404,31 @@ impl Storage for Node {
             self.calls.appending.store(events.len(), Ordering::SeqCst);
             YieldNow::default().await;
             let result = match self.alive() {
-                Ok(()) => self.storage.append(run, fence, after, events).await,
+                Ok(()) => {
+                    let result = self.storage.append(run, fence, after, events).await;
+                    let answer = match &result {
+                        Ok(_) => Answered::Accepted,
+                        Err(StorageError::Fenced) => Answered::Fenced,
+                        Err(error) => Answered::Failed(error.to_string()),
+                    };
+                    let mut seq = after;
+                    let events = events
+                        .iter()
+                        .map(|event| {
+                            seq = seq.next();
+                            StoredEvent::from_new(seq, event).decode().unwrap()
+                        })
+                        .collect();
+                    self.journal.push(
+                        Some(self.process),
+                        Did::Append {
+                            fence: fence.clone(),
+                            events,
+                            answer,
+                        },
+                    );
+                    result
+                }
                 Err(error) => Err(error),
             };
             self.calls.appending.store(0, Ordering::SeqCst);
@@ -290,6 +465,15 @@ impl Storage for Node {
                 .storage
                 .acquire(run, owner, ttl_ms, now_ms, reclaim)
                 .await?;
+            self.journal.push(
+                Some(self.process),
+                Did::Acquire {
+                    owner: owner.to_owned(),
+                    now: now_ms,
+                    reclaim,
+                    answer: acquired.clone(),
+                },
+            );
             let count = match &acquired {
                 Acquired::Held { .. } => &self.calls.held,
                 Acquired::Taken(_) => &self.calls.taken,
@@ -308,7 +492,16 @@ impl Storage for Node {
         Box::pin(async move {
             YieldNow::default().await;
             self.alive()?;
-            self.storage.renew(lease, ttl_ms, now_ms).await
+            let renewed = self.storage.renew(lease, ttl_ms, now_ms).await?;
+            self.journal.push(
+                Some(self.process),
+                Did::Renew {
+                    fence: lease.fence.clone(),
+                    now: now_ms,
+                    answer: renewed.as_ref().map(|lease| lease.expires_at_ms),
+                },
+            );
+            Ok(renewed)
         })
     }
 
@@ -316,7 +509,14 @@ impl Storage for Node {
         Box::pin(async move {
             YieldNow::default().await;
             self.alive()?;
-            self.storage.release(lease).await
+            self.storage.release(lease).await?;
+            self.journal.push(
+                Some(self.process),
+                Did::Release {
+                    fence: lease.fence.clone(),
+                },
+            );
+            Ok(())
         })
     }
 
@@ -418,12 +618,21 @@ impl Pending<'_> {
 pub struct Process<'w> {
     /// The agent.
     pub agent: DurableAgent<Node>,
+    /// Its number in the world, from 0, which the journal names it by.
+    pub index: usize,
     dead: Arc<AtomicBool>,
     calls: Arc<Calls>,
     world: &'w World,
 }
 
 impl Process<'_> {
+    /// Begins `abandon` of the world's run, to be polled by hand.
+    pub fn abandon(&self) -> LocalBoxFuture<'_, Result<(), RunError>> {
+        self.agent
+            .abandon(&self.world.id, "abandoned by the test")
+            .boxed_local()
+    }
+
     /// Whether an injected fault killed it.
     pub fn dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
@@ -431,15 +640,23 @@ impl Process<'_> {
 
     /// Begins a take of the world's run, to be polled by hand.
     pub fn begin(&self, mode: Mode, entry: Entry) -> Pending<'_> {
+        self.begin_with(mode, entry, false)
+    }
+
+    /// The same; when `stepwise`, a streamed take's host yields after each item, so
+    /// that a poll moves the take on by one item at most. Without it, a poll takes every
+    /// item that is ready, and moves the take past an append and the step after it.
+    pub fn begin_with(&self, mode: Mode, entry: Entry, stepwise: bool) -> Pending<'_> {
         let progress = Rc::new(RefCell::new(Vec::new()));
         let sink = progress.clone();
-        let (agent, world) = (&self.agent, self.world);
+        let (agent, world, index) = (&self.agent, self.world, self.index);
         let future = async move {
             let open = match entry {
                 Entry::Start => false,
                 Entry::Auto => agent.open_runs().await?.contains(&world.id),
             };
-            let context = ToolContext::new();
+            let mut context = ToolContext::new();
+            context.insert(Worker(index)).unwrap();
             if mode == Mode::Unary {
                 return if open {
                     agent.resume(&world.id, context).await
@@ -464,6 +681,9 @@ impl Process<'_> {
                         sink.borrow_mut().push(item);
                     }
                     Err(error) => result = Some(Err(error)),
+                }
+                if stepwise {
+                    YieldNow::default().await;
                 }
             }
             result.expect("the stream ended without an outcome")
@@ -612,6 +832,9 @@ pub struct Ran {
     pub takes: Vec<Take>,
     /// What the last take returned: the run's end.
     pub result: Result<PromptResponse, RunError>,
+    /// Whether two processes' takes overlapped: a frozen worker may then send a
+    /// request after another worker sent the next ones.
+    pub overlapping: bool,
 }
 
 /// One storage, model, clock and set of tools, for one run.
@@ -628,20 +851,53 @@ pub struct World {
     pub probe: Probe,
     /// The options of every process.
     pub options: DurableOptions,
+    /// Every storage call and tool effect, by process.
+    pub journal: Journal,
+    /// The clock of a world made by [`World::ticking`].
+    pub ticks: Option<TickClock>,
+    /// The processes made so far.
+    processes: AtomicUsize,
 }
+
+/// The run options of a world: a ticking world's backoff, 40 ticks, is longer than its
+/// lease, 30 ticks.
+pub fn run_options(restart_limit: u32, ticking: bool) -> RunOptions {
+    let mut options = RunOptions {
+        restart_limit,
+        ..RunOptions::default()
+    };
+    if ticking {
+        options.model_retry = RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 40,
+            max_delay_ms: 40,
+        };
+    }
+    options
+}
+
+/// The lease of a ticking world, in ticks: renewed every 10.
+pub const TTL: u64 = 30;
+/// How long a slow ticking world's tool calls and model replies last, in ticks.
+pub const SLOW: u64 = 2 * TTL;
+/// The suspend grace of a ticking world, in ticks: longer than the lease.
+pub const GRACE: u64 = 3 * TTL;
 
 impl World {
     /// A world whose model is shaped `shape`, flaky or not, and whose runs end after
     /// `restart_limit` restarts in a row.
     pub fn new(shape: Shape, flaky: bool, restart_limit: u32) -> Self {
+        Self::with_run(shape, flaky, run_options(restart_limit, false))
+    }
+
+    /// A world on [`KillClock`] whose runs record `run`.
+    pub fn with_run(shape: Shape, flaky: bool, run: RunOptions) -> Self {
         let options = DurableOptions {
             clock: Arc::new(KillClock::default()),
-            run: RunOptions {
-                restart_limit,
-                ..RunOptions::default()
-            },
+            run,
             ..DurableOptions::default()
         };
+        let journal = Journal::default();
         Self {
             shape,
             id: RunId::new("kill").unwrap(),
@@ -650,10 +906,42 @@ impl World {
                 shape,
                 flaky,
                 sent: Arc::default(),
+                delay: None,
             },
-            probe: Probe::yielding(),
+            probe: Probe::yielding().witnessed(Arc::new(journal.clone())),
             options,
+            journal,
+            ticks: None,
+            processes: AtomicUsize::new(0),
         }
+    }
+
+    /// A world on a [`TickClock`]: leases of [`TTL`] ticks, a suspend grace of
+    /// [`GRACE`], and the backoff of [`run_options`]. When `slow`, every tool call and
+    /// model reply lasts [`SLOW`] ticks, longer than the lease.
+    pub fn ticking(shape: Shape, flaky: bool, restart_limit: u32, slow: bool) -> Self {
+        let mut world = Self::with_run(shape, flaky, run_options(restart_limit, true));
+        let clock = TickClock::default();
+        world.options.clock = Arc::new(clock.clone());
+        world.options.lease_ttl_ms = TTL;
+        world.options.suspend_grace_ms = GRACE;
+        if slow {
+            let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+            world.responder.delay = Some((shared.clone(), SLOW));
+            world.probe = world.probe.clone().slowed(shared, SLOW);
+        }
+        world.ticks = Some(clock);
+        world
+    }
+
+    /// Moves a ticking world's time on by one.
+    pub fn tick(&self) {
+        self.ticks.as_ref().expect("not a ticking world").tick();
+    }
+
+    /// A ticking world's shared time.
+    pub fn now(&self) -> u64 {
+        self.ticks.as_ref().expect("not a ticking world").shared()
     }
 
     /// The run's input.
@@ -663,6 +951,14 @@ impl World {
 
     /// A new process.
     pub fn process(&self) -> Process<'_> {
+        self.process_with(|_| {})
+    }
+
+    /// A new process whose options `adjust` changes from the world's.
+    pub fn process_with(&self, adjust: impl FnOnce(&mut DurableOptions)) -> Process<'_> {
+        let mut options = self.options.clone();
+        adjust(&mut options);
+        let index = self.processes.fetch_add(1, Ordering::SeqCst);
         let model = Model::new(MockScript::default(), self.responder.clone());
         let agent = AgentBuilder::new(model)
             .preamble("You keep the user's notes.")
@@ -676,9 +972,12 @@ impl World {
             storage: self.storage.clone(),
             dead: dead.clone(),
             calls: calls.clone(),
+            process: index,
+            journal: self.journal.clone(),
         };
         Process {
-            agent: DurableAgent::new(agent, node, self.options.clone()).unwrap(),
+            agent: DurableAgent::new(agent, node, options).unwrap(),
+            index,
             dead,
             calls,
             world: self,
@@ -705,7 +1004,11 @@ impl World {
                     assert!(!process.dead(), "a dead process ended the run");
                     let result = take.ended.as_ref().map(clone_result).unwrap();
                     takes.push(take);
-                    return Ran { takes, result };
+                    return Ran {
+                        takes,
+                        result,
+                        overlapping: false,
+                    };
                 }
                 Some(Err(RunError::Storage(_))) if process.dead() => true,
                 None | Some(Err(RunError::Suspended)) => !schedule.same_value,
@@ -857,8 +1160,15 @@ impl World {
                     response == reference.response,
                     format!("the answer differs from the unbroken run's in {differing:?}"),
                 )?;
+                // A frozen worker's late send repeats an earlier request: with two
+                // workers, the requests are compared in the order first sent.
+                let sent = if ran.overlapping {
+                    first_sent(&sent)
+                } else {
+                    dedup(&sent)
+                };
                 ensure(
-                    dedup(&sent) == dedup(&reference.requests),
+                    sent == dedup(&reference.requests),
                     "the requests differ from the unbroken run's".into(),
                 )?;
             }
@@ -971,7 +1281,14 @@ pub struct References {
 impl References {
     /// The unbroken runs of `shape` in `mode`, with `restart_limit` recorded.
     pub fn of(shape: Shape, flaky: bool, mode: Mode, restart_limit: u32) -> Self {
-        let world = World::new(shape, flaky, restart_limit);
+        Self::with(shape, flaky, mode, restart_limit, false)
+    }
+
+    /// The same, recording the run options of a ticking world when `ticking`. The runs
+    /// are made on the kill clock: the events, the answer and the requests do not
+    /// depend on the clock, only the polls do.
+    pub fn with(shape: Shape, flaky: bool, mode: Mode, restart_limit: u32, ticking: bool) -> Self {
+        let world = World::with_run(shape, flaky, run_options(restart_limit, ticking));
         let ran = world.run(&Schedule::new(mode));
         assert_eq!(ran.takes.len(), 1);
         let untold = world.reference(&ran);
@@ -991,7 +1308,7 @@ impl References {
 
         // A limit of 1 would end the told run at its restart: it runs with a limit of
         // 2, and its `RunStarted` is given the limit of the runs it is compared with.
-        let cut = World::new(shape, flaky, restart_limit.max(2));
+        let cut = World::with_run(shape, flaky, run_options(restart_limit.max(2), ticking));
         cut.storage.fail_append(intent, AppendFault::AfterCommit);
         let mut told = cut.reference(&cut.run(&Schedule::new(mode)));
         assert_eq!(told.output, NOT_CONFIRMED);
@@ -1026,7 +1343,8 @@ impl World {
     }
 }
 
-fn clone_result(result: &Result<PromptResponse, RunError>) -> Result<PromptResponse, RunError> {
+/// A run's end, cloned.
+pub fn clone_result(result: &Result<PromptResponse, RunError>) -> Result<PromptResponse, RunError> {
     match result {
         Ok(response) => Ok(response.clone()),
         Err(RunError::Failed(failure)) => Err(RunError::Failed(failure.clone())),
@@ -1034,11 +1352,13 @@ fn clone_result(result: &Result<PromptResponse, RunError>) -> Result<PromptRespo
     }
 }
 
-fn ensure(condition: bool, message: String) -> Result<(), String> {
+/// `Ok` when `condition` holds, else `message`.
+pub fn ensure(condition: bool, message: String) -> Result<(), String> {
     if condition { Ok(()) } else { Err(message) }
 }
 
-fn json(value: &impl serde::Serialize) -> Value {
+/// `value` as JSON.
+pub fn json(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap()
 }
 
@@ -1048,6 +1368,17 @@ fn dedup(values: &[Value]) -> Vec<&Value> {
     let mut out: Vec<&Value> = Vec::new();
     for value in values {
         if out.last() != Some(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// `values` without any repeat, in the order each was first seen.
+fn first_sent(values: &[Value]) -> Vec<&Value> {
+    let mut out: Vec<&Value> = Vec::new();
+    for value in values {
+        if !out.contains(&value) {
             out.push(value);
         }
     }

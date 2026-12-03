@@ -315,7 +315,11 @@ pub struct ToolCallInterrupted {
 pub enum ToolReplay {
     /// Runs again, with the same idempotency key.
     Safe,
-    /// Answered "interrupted" and never run again.
+    /// Answered "interrupted" and never run again. The call is started at most once,
+    /// by the worker that recorded it, even when another worker takes the run over;
+    /// but a worker frozen after recording it may start it late, after the model was
+    /// told it may or may not have taken effect (design note, section 26;
+    /// [issue #25](https://github.com/radumarias/rig-durable/issues/25)).
     Unsafe,
 }
 

@@ -279,13 +279,13 @@ fn a_held_lease_is_waited_out_on_the_clock() {
             .start(r1(), RunInput::new(PROMPT), ToolContext::new())
             .await
             .unwrap();
-        assert_eq!(clock.slept(), [5_000]);
+        assert_eq!(clock.waits(), [5_000]);
         assert_eq!(events(&storage, &r1()).await.len(), 10);
     });
 }
 
 #[test]
-fn a_worker_whose_lease_was_taken_over_stops_without_finishing() {
+fn a_frozen_worker_is_taken_over_and_stops_without_finishing() {
     let clock = TestClock::at(1_000);
     let (wait, open) = Wait::closed();
     let storage = MemoryStorage::new();
@@ -302,10 +302,26 @@ fn a_worker_whose_lease_was_taken_over_stops_without_finishing() {
 
     let mut first = Box::pin(agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
     until_started(&mut first, &wait);
-    // The tool outlives the lease (renewal comes with D-07), and worker B takes the run.
-    let taken = block_on(storage.acquire(&r1(), "B", 5_000, 6_000, false)).unwrap();
-    assert!(matches!(taken, Acquired::Taken(_)));
+    // While A is polled it renews its lease, also when the tool outlives the first
+    // lease: worker B is held.
+    for _ in 0..10 {
+        assert!((&mut first).now_or_never().is_none());
+    }
+    assert!(clock.now() > 6_000);
+    let held = block_on(storage.acquire(&r1(), "B", 5_000, clock.now(), false)).unwrap();
+    let Acquired::Held {
+        owner,
+        expires_at_ms,
+    } = held
+    else {
+        panic!("B took a lease that A renews: {held:?}")
+    };
+    assert_eq!(owner, "A");
+    // A is frozen, not polled, past its lease: B takes the run.
+    let taken = block_on(storage.acquire(&r1(), "B", 5_000, expires_at_ms, false)).unwrap();
+    assert!(matches!(taken, Acquired::Taken(_)), "{taken:?}");
 
+    // A thaws: the tool returns, and A is fenced at its next renewal or append.
     open.send(()).unwrap();
     let result = block_on(first);
     assert!(matches!(result, Err(RunError::LeaseLost)), "{result:?}");
@@ -320,7 +336,7 @@ fn a_worker_whose_lease_was_taken_over_stops_without_finishing() {
         ]
     );
     // A's release left B's lease alone.
-    let held = block_on(storage.acquire(&r1(), "C", 5_000, 6_000, false)).unwrap();
+    let held = block_on(storage.acquire(&r1(), "C", 5_000, expires_at_ms, false)).unwrap();
     assert!(
         matches!(&held, Acquired::Held { owner, .. } if owner == "B"),
         "{held:?}"
@@ -353,7 +369,7 @@ fn a_retryable_model_error_is_tried_again_after_a_backoff() {
             .await
             .unwrap();
         assert_eq!(response.output(), "hi");
-        assert_eq!(clock.slept(), [1_000, 2_000]);
+        assert_eq!(clock.waits(), [1_000, 2_000]);
 
         let events = events(&storage, &r1()).await;
         let attempts: Vec<(u32, bool, &str)> = events
@@ -480,7 +496,7 @@ fn a_streamed_attempt_that_fails_mid_reply_is_tried_again() {
             panic!("the stream does not end with Done")
         };
         assert_eq!(response.output(), "hi");
-        assert_eq!(clock.slept(), [1_000]);
+        assert_eq!(clock.waits(), [1_000]);
         let requests = model.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);
@@ -534,7 +550,7 @@ fn model_retries_follow_the_runs_recorded_policy() {
             panic!("{error}")
         };
         assert_eq!(failure.kind, FailureKind::Model);
-        assert_eq!(clock.slept(), [10]);
+        assert_eq!(clock.waits(), [10]);
         assert_eq!(model.request_count(), 2);
         let events = events(&storage, &r1()).await;
         assert_eq!(kinds(&events).last(), Some(&"run_finished"));
@@ -572,7 +588,7 @@ fn a_model_error_that_is_not_retryable_ends_the_run() {
         };
         assert_eq!(failure.kind, FailureKind::Model);
         assert_eq!(failure.message, rig.to_string());
-        assert!(clock.slept().is_empty());
+        assert!(clock.waits().is_empty());
         assert_eq!(model.request_count(), 1);
         assert_eq!(
             kinds(&events(&storage, &r1()).await),

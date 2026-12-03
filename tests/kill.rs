@@ -5,7 +5,7 @@
 //!
 //! The world, the schedules and the oracle are in `common::world`. Every schedule here
 //! runs one worker at a time: a second worker taking a run over while the first still
-//! drives it is D-07's.
+//! drives it is in `tests/takeover.rs` (row D-07).
 
 mod common;
 

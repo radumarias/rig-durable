@@ -1,6 +1,7 @@
-//! Every wait of a take goes through [`Watch::run`], so that one place decides what may
-//! end it: today a [`DurableAgent::suspend`](crate::DurableAgent::suspend) of the run;
-//! with D-07, a lease renewal that finds the lease taken.
+//! Every wait of a take goes through [`Watch::run`], so that one place decides when a
+//! [`DurableAgent::suspend`](crate::DurableAgent::suspend) of the run ends it. A lease
+//! taken by another worker ends the whole take from outside, where the lease is renewed
+//! beside it (design note, section 26).
 
 use std::future::Future;
 use std::pin::pin;

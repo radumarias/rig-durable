@@ -73,10 +73,11 @@
 //! [`DurableAgent::start`] and [`DurableAgent::stream`] start a run, or find the run a
 //! retried call started. [`DurableAgent::resume`] and [`DurableAgent::resume_stream`]
 //! continue a run that a crash, a dropped future or [`DurableAgent::suspend`] stopped, by
-//! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on. Leases
-//! are not renewed yet while a run is driven: until they are, a step that outlasts
-//! `lease_ttl_ms` lets a waiting worker take the run over. The design is in
-//! `docs/design.md` in the repository.
+//! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on. A run is
+//! driven by one worker at a time, which holds its lease and renews it while it drives
+//! the run; another worker takes the run over only once the lease has lapsed, and the
+//! first is then fenced out of the log. The design is in `docs/design.md` in the
+//! repository.
 
 #![forbid(unsafe_code)]
 

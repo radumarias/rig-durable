@@ -77,8 +77,11 @@ pub enum RunError {
         /// The agent's model now.
         current: ModelRef,
     },
-    /// Another worker took the run's lease, and the append was refused. The run is
-    /// that worker's now.
+    /// Another worker took the run's lease: a renewal found it taken, or an append was
+    /// refused. This take wrote nothing after the takeover, and the run is that
+    /// worker's now. The take may have committed the run's `RunFinished` just before
+    /// it learned of the takeover; `start` or `resume` then returns the recorded
+    /// outcome.
     #[error("the run's lease was taken by another worker")]
     LeaseLost,
     /// The storage failed.
