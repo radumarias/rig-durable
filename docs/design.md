@@ -1151,7 +1151,8 @@ Differs:
   Durable does (spec 8.3), and rebuild the request with `prepare_request`.
 - A `Storage` that forwards calls from the main thread to a worker (section 14).
 - MCP tools (D-13). They go through the same tool path; their annotations come from the
-  MCP server, so a host may want to trust `idempotent_hint` only for servers it knows.
+  MCP server, so a host may want to trust `idempotent_hint` only for servers it knows. Done in
+  D-13: section 28.
 
 ## 18. Decisions for the owner
 
@@ -2281,3 +2282,115 @@ design:
   `RunOptions`, `RetryPolicy` and `RunInput` are `#[non_exhaustive]` and built from
   `Default` (or `RunInput::new`) with `with_*` setters; `RetryPolicy` is no longer
   `Copy`.
+
+## 28. Changes made by D-13
+
+Row D-13: "`mcp` feature, native only: MCP tools through `rig-rmcp`, recorded and
+replayed like any other tool call". Done when: "A run that calls an MCP tool resumes
+after a kill without calling it twice".
+
+### 28.1 The crate
+
+Rig 0.47 has no MCP feature in `rig-core` or `rig-agent`; MCP lives in the separate
+crate `rig-rmcp`, which rig-agent's docs name as "the native-only `rig-rmcp` crate". Its
+releases follow Rig's: `rig-rmcp` 0.47.2 needs `rig-core` 0.47.2 and `rmcp` 3.9 or
+later, and has the same minimum Rust version, 1.97.1. The `mcp` feature depends on it
+pinned exactly, `=0.47.2`, as `rig-core` and `rig-agent` are, and re-exports it as
+`rig_durable::mcp::rig_rmcp` (and `rmcp` through it), so that a host uses the versions
+this build was tested with. `rig-rmcp` is a compile error on `wasm32` (rmcp's client
+handler must be `Send + Sync`, which Rig's Wasm tool registry is not), so `mcp` is a
+compile error there too, as `sqlite` is. It needs a Tokio runtime at call time; the
+crate itself still does not.
+
+### 28.2 Recorded and replayed like any tool
+
+`rig-rmcp` turns each MCP tool into a `DynamicTool`: registered on the agent directly,
+or kept in step with the server's list by `McpClientHandler` through the agent's
+`ToolServerHandle`. Either way the tool is in the turn's catalog and request, and the
+driver runs it through the tool path of section 7, unchanged: intent committed before
+the request is sent, result committed before the model sees it, the attempt's
+`IdempotencyKey` and `FencingToken` in its context. The driver needs no MCP case. A
+call cut off by a crash is closed by its replay class.
+
+### 28.3 The replay class of an MCP tool: `Unsafe` unless the host trusts the server
+
+`rig-rmcp` copies the server's `readOnlyHint`, `destructiveHint`, `idempotentHint` and
+`openWorldHint` into the tool's Rig annotations. Section 7 makes a tool annotated
+read-only or idempotent `Safe`, so with nothing more a server's own word would decide
+that a cut-off call is sent again. That is the wrong default:
+
+- The MCP specification says a client must treat tool annotations as untrusted unless
+  they come from a trusted server. They are hints for display and policy.
+- Rig says the same: `Touches::from_hints`, for annotations Rig cannot check "such as
+  those an MCP server sends", never makes a call one that is run again after a restart,
+  and `rig-rmcp`'s docs repeat it.
+- The two mistakes cost different things. A call wrongly `Unsafe` is answered
+  "interrupted, may or may not have taken effect", and the model can check and call
+  again. A call wrongly `Safe` repeats a side effect, which is what this crate promises
+  not to do.
+
+So `rig_durable::mcp` registers MCP tools with their server's `read_only_hint` and
+`idempotent_hint` cleared, `Hints::Untrusted` by default: every call is `Unsafe`. The
+title and the destructive and open-world hints stay, for the host's own policies. The
+host opts in two ways, both recorded, so that every resume decides the same way:
+
+- `Hints::Trusted` keeps a server's hints, for a server the host vouches for. A tool it
+  calls read-only or idempotent is `Safe` and is sent again with the same key.
+- `RunOptions::with_tool_replay(name, replay)` sets the class of one tool by name,
+  either way, as for any tool (section 7).
+
+The class is fixed at the call's first intent from the definition in the turn's
+recorded request, so a server that changes its hints, or a host that changes its
+trust, does not change the class of a call already written.
+
+The two ways in are `mcp::tool(McpTool, Hints) -> DynamicTool`, for
+`AgentBuilder::dynamic_tool`, and `mcp::ToolSink<S>`, a `ManagedToolSink` that wraps
+the agent's `ToolServerHandle` for `McpClientHandler`, so that the tools registered at
+connect and after each list change are treated alike. A host that registers MCP tools
+straight from `rig-rmcp` still gets them recorded and replayed, with their servers'
+hints trusted as if it had written them; the module docs say so.
+
+Clearing the hints was chosen over the alternatives:
+
+- Marking MCP tools some other way: a `ToolDefinition` has no field for it, the
+  `DynamicTool` handler reports no footprint, and the liveness probe `rig-rmcp` adds
+  is not visible in the catalog. The annotations are the only place recorded with the
+  request that the replay class is fixed from.
+- A per-run list of untrusted tool names in `RunOptions`: MCP tools come and go with
+  the server's list, and a new field in `RunStarted` changes log format 1.
+- Distrusting all hints: a local tool's annotations are the host's own code, and
+  section 7 trusts them.
+
+### 28.4 The key reaches the server
+
+An MCP tool cannot read its `ToolContext`: the server can only see the request. So with
+the `mcp` feature the driver also puts the call's key and token in the context's
+`rig_rmcp::McpMeta`, which `rig-rmcp` sends as the request's `_meta`: the key's Display
+form under `rig-durable/idempotency-key` (`mcp::IDEMPOTENCY_KEY_META`) and the token's
+JSON form under `rig-durable/fencing-token` (`mcp::FENCING_TOKEN_META`). They go over
+any `McpMeta` the host put in the inbound context, replacing only those two keys, and
+under any `_meta` a tool derives with `McpTool::with_call_meta`, which `rig-rmcp`
+applies last. Both names have a prefix, as MCP asks of `_meta` keys that are not its
+own, and are stable, like the context keys. A server that deduplicates by the key makes
+its tool safe to send again, and may then be trusted.
+
+### 28.5 Tests
+
+`tests/mcp.rs` runs section 8's two calls against an MCP server in the same process,
+served by `rmcp` over in-memory duplex pipes on a Tokio runtime. `search_notes` says it
+only reads; `append_to_note` says nothing. As in the kill tests, the run is killed at
+every append, with the fault before and after the commit, and resumed by a new process
+on a new connection to the same server:
+
+- No tool call reaches the server twice. Every recorded call is answered from the log
+  or reported cut off, and the answer is the unbroken run's, or the one of a model told
+  a call may not have taken effect.
+- A kill after `append_to_note`'s result was committed resumes with the server called
+  once and the unbroken answer: the row's check.
+- A kill that loses `append_to_note`'s result after the server ran it is answered
+  "interrupted, may or may not have taken effect" and not run again.
+- With `Hints::Trusted`, `search_notes` is `Safe`, and a kill while it ran sends it
+  again, with the same key in `_meta`.
+- An unbroken run records both calls `Unsafe` and sends each call's key and token; an
+  agent whose tools come from `McpClientHandler` through `ToolSink` records them
+  `Unsafe` too.

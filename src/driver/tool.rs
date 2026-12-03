@@ -203,20 +203,25 @@ impl<S: Storage> Take<'_, S> {
 
         // Before the intent: a failure here is not the effect's.
         let mut context = self.context.clone();
-        context
-            .insert(IdempotencyKey::new(
-                self.writer.run.clone(),
-                self.started.start.clone(),
-                turn,
-                index,
-            ))
-            .and_then(|_| {
-                context.insert(FencingToken::new(
-                    self.writer.run.clone(),
-                    self.started.start.clone(),
-                    self.writer.fence.epoch,
-                ))
-            })
+        let idempotency = IdempotencyKey::new(
+            self.writer.run.clone(),
+            self.started.start.clone(),
+            turn,
+            index,
+        );
+        let token = FencingToken::new(
+            self.writer.run.clone(),
+            self.started.start.clone(),
+            self.writer.fence.epoch,
+        );
+        // An MCP tool sends them to its server in the request's `_meta` (design note,
+        // section 28).
+        #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+        let meta = crate::mcp::put_meta(&mut context, &idempotency, &token);
+        #[cfg(not(all(feature = "mcp", not(target_arch = "wasm32"))))]
+        let meta = Ok::<(), rig_core::tool::ToolContextError>(());
+        meta.and_then(|_| context.insert(idempotency))
+            .and_then(|_| context.insert(token))
             .map_err(|error| {
                 Stop::run(
                     FailureKind::Other,

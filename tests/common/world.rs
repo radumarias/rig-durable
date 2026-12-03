@@ -91,6 +91,16 @@ struct Sent {
 }
 
 impl Responder {
+    /// A model shaped `shape`, flaky or not, that has sent nothing yet.
+    pub fn new(shape: Shape, flaky: bool) -> Self {
+        Self {
+            shape,
+            flaky,
+            sent: Arc::default(),
+            delay: None,
+        }
+    }
+
     /// Every request sent so far, as JSON, in order.
     pub fn requests(&self) -> Vec<Value> {
         self.sent.lock().unwrap().requests.clone()
@@ -906,12 +916,7 @@ impl World {
             shape,
             id: RunId::new("kill").unwrap(),
             storage: MemoryStorage::new(),
-            responder: Responder {
-                shape,
-                flaky,
-                sent: Arc::default(),
-                delay: None,
-            },
+            responder: Responder::new(shape, flaky),
             probe: Probe::yielding().witnessed(Arc::new(journal.clone())),
             options,
             journal,

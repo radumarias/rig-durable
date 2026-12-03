@@ -40,6 +40,30 @@ every attempt, to pass to a service that deduplicates, and a `FencingToken`, hig
 each later take of the run, to pass to a service that refuses a late effect of an older
 take.
 
+## Features
+
+No feature is on by default.
+
+| Feature | Targets | Gives |
+|---|---|---|
+| (none) | all | `MemoryStorage`: the log in memory |
+| `sqlite` | native only | `SqliteStorage`: a SQLite file, with a bundled SQLite |
+| `opfs` | `wasm32-unknown-unknown` only | `OpfsStorage`: a SQLite file in the browser's Origin Private File System |
+| `conformance` | all | `rig_durable::conformance`: the suite every `Storage` backend must pass |
+| `mcp` | native only | `rig_durable::mcp`: MCP tools through `rig-rmcp` 0.47.2, recorded and replayed like any other tool |
+
+`sqlite` and `mcp` are a compile error on `wasm32`, and `opfs` on other targets, so list
+the features instead of using `--all-features`.
+
+With `mcp`, register an MCP server's tools through `rig_durable::mcp`: `mcp::tool` for
+one tool, or `mcp::ToolSink` around the agent's `ToolServerHandle` for `rig-rmcp`'s
+`McpClientHandler`. A server's `readOnlyHint` and `idempotentHint` are not trusted by
+default, so a call to an MCP tool that a crash cut off is never sent again; pass
+`Hints::Trusted` for a server you vouch for, or set one tool's class with
+`RunOptions::with_tool_replay`. Every MCP request carries the call's idempotency key and
+fencing token in its `_meta`, under `rig-durable/idempotency-key` and
+`rig-durable/fencing-token`. `rig-rmcp` needs a Tokio runtime.
+
 A `RunError` keeps the cause of a storage failure as its `source()`, not in its message:
 print the chain, with `anyhow`'s `{:#}` or by walking `source()`.
 
@@ -83,7 +107,8 @@ the plan.
   unfinished runs carry over.
 - A build reads the logs of older builds. An older build refuses a newer log and leaves
   it untouched.
-- The form of an `IdempotencyKey` and the context keys tools read are stable.
+- The form of an `IdempotencyKey`, the context keys tools read and the MCP `_meta` keys
+  are stable.
 - A conformance case is added or tightened only in a minor release.
 - The minimum supported Rust version, 1.97.1, is raised only in a minor release.
 
