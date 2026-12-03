@@ -180,6 +180,52 @@ call run again after a crash sees the same key and a higher epoch. In the two-wo
 tests, a frozen worker's late effect carries a lower epoch than the take that answered
 its call "interrupted".
 
+## Outcomes
+
+Phase 2 fixed the findings in this row. "Accepted" findings keep the item as it is, for
+the reason given above; the owner confirms them with this file. The three owner
+findings are implemented as recommended, each in its own commit, so that a different
+decision is one revert; they stay pending until the owner decides.
+
+| # | Outcome |
+|---|---|
+| 1 | Fixed: `check_format` is `pub(crate)` |
+| 2 | Fixed: the inherent `fail_next_append` methods are gone; the backends' `AppendFaults` impls remain, behind `conformance`; both examples crash by dropping the run's future |
+| 3 | Fixed: `rig_durable::rig_agent` and `rig_durable::rig_core`; the crate docs, the README and the examples use them |
+| 4 | Fixed: `resume(id: RunId, ..)` |
+| 5 | Accepted |
+| 6 | Fixed, with `StorageError::backend` |
+| 7 | Fixed; `Event::encode` stays public and says what for |
+| 8 | Accepted |
+| 9 | owner: pending. Implemented as recommended (commit "a random start id in every idempotency key"): `RunStarted.start`, keys `{run}/{start}/{turn}/{index}`, `IdempotencyKey::new`, `#[non_exhaustive]`. A test checks that a retried `start` by another worker keeps the committed start id and refuses another input |
+| 10 | Fixed: `RunIdError::ControlCharacter`; the header and length notes are on `IdempotencyKey` |
+| 11 | owner: pending. Implemented as recommended (commit "rename the browser feature to opfs") |
+| 12 | owner: pending. Implemented as recommended (commit "non_exhaustive options with setters"); `RetryPolicy` is no longer `Copy` |
+| 13 | Fixed: the `Storage` docs |
+| 14 | Accepted |
+| 15 | Accepted |
+| 16 | Accepted |
+| 17 | Accepted |
+| 18 | Fixed: `runs_are_send` covers `Unpin`, `Send + Sync` of `DurableAgent` over `MemoryStorage` and `Arc<dyn Storage>`, the futures over `Arc<dyn Storage>` and the error types; `sqlite_runs_are_send` covers `SqliteStorage` |
+| 19 | Fixed |
+| 20 | Fixed; the examples, the browser test harness and the README print the chain |
+| 21 | Fixed |
+| 22 | Accepted |
+| 23 | Accepted |
+| 24 | Accepted |
+| 25 | Fixed: stated on `IdempotencyKey` and `FencingToken`; neither refuses unknown fields, which their tests check |
+| 26 | Fixed: the `conformance` module docs |
+| 27 | Accepted; stated in "Versions and stability" |
+| 28 | Accepted |
+| 29 | Done as proposed: `cargo-semver-checks` 0.52.0, built from crates.io, runs on the crate with `--only-explicit-features --features conformance,sqlite --baseline-rev 3bd9e35`. At version 0.0.1 every change may break, so it skips all 279 checks; with `--release-type patch` it runs 235 and reports this row's breaking changes: a removed derive (`Copy` on `RetryPolicy`), enums and structs marked `#[non_exhaustive]`, a variant added to an exhaustive enum (`RunIdError`), the renamed feature, and the removed `check_format`. It does not see a changed parameter type (`resume`), an added `Unpin`, or the removed inherent `fail_next_append`, which a trait method of the same name now covers under `conformance`. The CI job is left to D-12 or later, once a baseline is published |
+| 30 | Fixed: the design-note link, the backends' docs, the `Event` docs, the features table, `doc(cfg)` on docs.rs |
+| 31 | Fixed: "Versions and stability" in the crate docs and the README |
+| 32 | Fixed (commit "a fencing token in the tool context"), on top of finding 9's start id: `FencingToken { run, start, epoch }` under `rig_durable.fencing_token`, documented as above. A test checks a call run again by a later take: same key, higher epoch. The two-worker audit checks every effect's token: its epoch is that of the take that committed its intent, and a late effect's is below the holder's. With the token's epoch fixed at 1, the two-worker tests and the agent test fail |
+| 33 | Fixed: `+ Unpin` on both streams |
+| 34 | Accepted |
+| 35 | Fixed: one predicate in `lib.rs` and `Cargo.toml` |
+| 36 | Fixed |
+
 ## Owner decisions
 
 The coordinator implements the recommendation while the owner decides; each owner change
