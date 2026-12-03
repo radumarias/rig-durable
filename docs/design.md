@@ -874,8 +874,8 @@ sets `reclaim_own_leases` only if it knows no other process can use the database
 crash, the restarted app takes its own lease back at once, with a new epoch that fences
 anything the old process might still write. That knowledge must come from a lock. In a
 browser it comes from the OPFS database itself, where the sync-access-handle VFS lets
-only one worker open the database (D-09 confirms it), or from a Web Lock, as Pi Durable
-advises for IndexedDB. Natively it comes from SQLite's `locking_mode = EXCLUSIVE` or a
+only one worker open the database (D-09 confirmed it, section 23), or from a Web
+Lock, as Pi Durable advises for IndexedDB. Natively it comes from SQLite's `locking_mode = EXCLUSIVE` or a
 lock file. Without such a lock, two processes with one id would take the run from each
 other at every step: promise 2 would still hold, but each in-flight `Unsafe` call would be
 answered "interrupted".
@@ -1361,3 +1361,72 @@ D-08 adds the native SQLite backend, `rig_durable::SqliteStorage` (sections 11, 
   `--all-features`, which now includes `sqlite`. The wasm32 clippy and build use
   `--features conformance` instead of `--all-features`. The plain wasm32 build is
   unchanged.
+
+## 23. Changes made by D-09
+
+D-09 adds the browser backend, `rig_durable::OpfsStorage` (sections 11, 12 and 14),
+behind the `browser` feature. Its choices:
+
+- **Shared code, not a second backend.** `rusqlite` 0.43 builds for `wasm32` on
+  `sqlite-wasm-rs`, so the browser backend is D-08's `SqliteStorage` with another way to
+  open the connection: the schema, the migration, the transactions, the fault injection
+  and the integer checks are one code path on both targets. `src/sqlite.rs` now builds
+  with `sqlite` on native targets or with `browser` on `wasm32`; its `open` and
+  `open_in_memory` stay native, and its `init` takes the journal mode to require.
+  `SqliteStorage` is public on native targets only; `OpfsStorage` in `src/opfs.rs`
+  wraps it.
+- **Feature and dependencies.** `browser = ["dep:rusqlite", "dep:sqlite-wasm-rs",
+  "dep:sqlite-wasm-vfs", "dep:futures-util"]`, all under `cfg(target_arch = "wasm32")`.
+  `rusqlite` 0.43.0 with only `ffi-sqlite-wasm-rs`; `sqlite-wasm-rs` 0.6.3 with
+  `wasm-bindgen`, as a direct dependency, or linking fails; `sqlite-wasm-vfs` 0.3.0 with
+  `sahpool`, the OPFS sync-access-handle pool VFS; `futures-util` 0.3.34 for an async
+  lock. `sqlite-wasm-rs` 0.7.0 is out, but `rusqlite` 0.43 requires `<0.7`. Enabling
+  `browser` on a native target is a `compile_error!`, as `sqlite` is on `wasm32`, so
+  `--all-features` works on neither: CI lists the features per target, and docs.rs
+  builds `conformance` and `sqlite`.
+- **Opening.** `OpfsStorage::open(name).await` installs the pool VFS (name
+  `rig-durable-opfs`, OPFS directory `rig-durable`, not made the default VFS) on the
+  first call in a worker, keeps at least three free slots beyond the files in use (the
+  pool does not grow by itself), and opens `name` without `SQLITE_OPEN_URI`. Opens in a
+  worker run one at a time behind an async lock. The pool VFS does not coordinate two
+  connections to one file, so a second `open` of a name already open in the worker
+  returns the same connection, as a clone does. An empty name and `:memory:` are
+  refused. Browser errors are stringified into `Backend` (section 12).
+- **Journal mode: a rollback journal, measured.** On the pool VFS, `PRAGMA journal_mode
+  = WAL` is answered `delete`: the VFS has no shared memory, as section 12 expected. The
+  backend sets `journal_mode = DELETE` and `synchronous = FULL` and refuses a database
+  that answers another mode. WAL would need `locking_mode = EXCLUSIVE`; it was not
+  tried, since the pool VFS is made and tested for the rollback journal. A sync is the
+  access handle's `flush()`.
+- **The lock of section 11, confirmed.** While one worker has the pool installed, an
+  `open` in a second worker of the origin fails at once with the browser's
+  `NoModificationAllowedError`. Once the first page closes, the second worker's retried
+  `open` succeeds. After a reload the old worker's handles can outlive it for a moment,
+  so the docs tell a host to retry `open` for a few seconds; in the tests the first
+  attempt after a reload or restart succeeded.
+- **What durability was observed** (headless Chromium from Playwright 1.63, Linux, one
+  machine). The conformance suite passes with faults, 22 cases, each on a new database
+  in OPFS inside a dedicated worker. A log of five events under two leases, with the
+  lease rows, reads back the same after a reload of the page, in a second worker after
+  the first page closed, and after a restart of the browser on the same profile; the
+  next take is then epoch 3. The browser and all its processes killed with SIGKILL
+  while appending one event per transaction, in three rounds (after 50, 200 and 400
+  acknowledged appends), lost no append that had returned `Ok`; the log was whole,
+  `1..=n`, and took the next append. A SIGKILL keeps the operating system's page cache,
+  so this does not show that a commit survives a power cut, and no such claim is made
+  (owner decision 3). Firefox and Safari were not run: only Chromium is installed for
+  Playwright here.
+- **The browser tests.** `tests/browser` is a harness crate outside the package (its own
+  workspace, `publish = false`, not in `include`), a page whose dedicated module worker
+  loads it, and `run.mjs`, which builds it, binds it with `wasm-bindgen` 0.2.130 (the
+  CLI must match), serves it on `http://localhost` and drives it with Playwright in a
+  persistent profile: the four checks above. It exits non-zero on the first failure. A
+  panic in the worker fails the pending call instead of hanging it.
+  `wasm-bindgen-test` was not used: it would need a matching chromedriver, and it
+  cannot reload a page or kill the browser.
+- **CI.** Native clippy, tests and the minimum-Rust build use `--features
+  conformance,sqlite` instead of `--all-features`. The wasm32 clippy and build also run
+  with `--features conformance,browser`, and the minimum-Rust job builds that for
+  wasm32 too. A new `browser` job installs `wasm-bindgen-cli` 0.2.130 and Playwright's
+  Chromium, runs clippy on the harness and runs `node tests/browser/run.mjs`. The fmt
+  job also checks the harness.

@@ -6,6 +6,17 @@ takes effect; after a restart the run is replayed and continues where it stopped
 
 Status: skeleton. See [TASKS.md](TASKS.md) for the plan.
 
+## Where the log is kept
+
+- `sqlite` feature, native targets: a SQLite file in WAL mode with `synchronous = FULL`.
+  A commit that returned is on disk, also across a power cut.
+- `browser` feature, `wasm32` in a dedicated Web Worker: a SQLite file in the browser's
+  Origin Private File System, with a rollback journal and `synchronous = FULL` (OPFS
+  offers no WAL). In Chromium the log survives a reload, a browser restart and the
+  browser being killed while it writes, with no acknowledged write lost. A power cut
+  was not tested and is not promised. Firefox and Safari have not been tested yet.
+  Call `navigator.storage.persist()` so that the browser does not evict the data.
+
 ## Licence
 
 Licensed under either of
