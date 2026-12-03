@@ -8,7 +8,7 @@ takes effect; after a restart the run is replayed and continues where it stopped
 
 ```toml
 [dependencies]
-rig-durable = { version = "0.0.1", features = ["sqlite"] }
+rig-durable = { version = "0.1.0", features = ["sqlite"] }
 ```
 
 Build a Rig agent as usual, wrap it in a `DurableAgent` over a `Storage`, and give each run
@@ -70,7 +70,7 @@ and the design in [docs/design.md](docs/design.md).
 
 ## Status
 
-Pre-release. `DurableAgent` records and drives runs, and resumes a run that a crash or a
+Version 0.1.0, the first release; see [CHANGELOG.md](CHANGELOG.md). `DurableAgent` records and drives runs, and resumes a run that a crash or a
 `suspend` stopped. A worker renews its run's lease while it drives the run, and a second
 worker takes the run over only once the lease has lapsed. See [TASKS.md](TASKS.md) for
 the plan.
