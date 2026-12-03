@@ -1306,3 +1306,58 @@ D-04 adds the conformance suite that every `Storage` backend runs (sections 11 a
   one bug.
 - **CI.** Clippy (native and wasm32), the tests, the wasm32 build and the minimum-Rust
   build also run with `--all-features`. Running the suite inside a browser is D-09's.
+
+## 22. Changes made by D-08
+
+D-08 adds the native SQLite backend, `rig_durable::SqliteStorage` (sections 11, 12 and
+14), behind the `sqlite` feature. It follows the note and took these smallest choices:
+
+- **Feature and dependency.** `sqlite = ["dep:rusqlite"]`. `rusqlite` 0.43.0 (needs Rust
+  1.89, below the 1.97.1 pin) with `default-features = false` and `bundled`, so that
+  neither CI nor a user needs a system SQLite, only a C compiler. Its default
+  `ffi-sqlite-wasm-rs` feature belongs to the browser backend and stays off. The
+  dependency sits under `cfg(not(target_arch = "wasm32"))`, the module is not built on
+  wasm32, and enabling `sqlite` there is a `compile_error!` with a message. A host that
+  builds for both lists its features per target.
+- **Opening.** `SqliteStorage::open(path)` sets `busy_timeout` (5 s), `journal_mode =
+  WAL` and `synchronous = FULL` (owner decision 3), and refuses a file that will not
+  switch to the WAL, since the durability promise is made for it. `open_in_memory()` is
+  for tests and has no WAL. Clones share one connection. Two storages, or two processes,
+  may open one file.
+- **Schema.** The tables of section 12, created `IF NOT EXISTS` inside one
+  `BEGIN IMMEDIATE` that also reads and sets `PRAGMA user_version` (1 now). A later
+  version adds its step after the `found < 1` one in `migrate`. A database with a higher
+  version is refused with a `Backend` error and left untouched.
+- **Transactions.** `append`, `acquire` and `delete` run in `BEGIN IMMEDIATE`, so the
+  lease row and `max(seq)` are read under the write lock: another process cannot take
+  the lease or append between the check and the insert, and the fence is checked before
+  the seq. `renew` and `release` are one `UPDATE ... WHERE run, owner, epoch`. `load` and
+  `open_runs` are single reads. `open_runs` takes the kind of each run's last event from
+  SQLite's bare-column rule for `MAX(seq)`; it scans the whole `events` index, which is
+  fine for the one call at start-up it is made for.
+- **The mutex.** `Mutex<Connection>` is locked inside the future's first poll, for one
+  call, and is never held across an `.await`; a poisoned lock is recovered because a
+  panic rolls the open transaction back. So a dropped future has done all its work or
+  none, which `dropped_append_is_all_or_nothing` checks. The calls block the thread for
+  an fsync, or up to the busy timeout when another process writes; v0 accepts it as
+  section 14 says, and a host may wrap them in `spawn_blocking`.
+- **Integers.** SQLite integers are `i64`. A `u64` above `i64::MAX` (a `now_ms` or
+  `at_ms` that large, or a `ttl` that saturates past it) is refused with `Backend`; a
+  stored negative or out-of-range value is reported as a corrupt database.
+- **Faults.** `SqliteStorage::fail_next_append(AppendFault)` is public, like
+  `MemoryStorage::fail_append`, and `AppendFaults` is implemented under the
+  `conformance` feature, so `conformance::run_with_faults` runs. `BeforeCommit` writes
+  the events into the transaction and rolls it back, and wins over a fence or seq error;
+  `AfterCommit` commits and then fails, unless the append was refused.
+- **Tests.** The suite passes on a database file (a new file per case) and in memory,
+  with faults. Restart: the writer closes and reopens in one process; and across
+  processes, the test binary runs itself under an environment variable, process 1
+  writes a log and two leases and `abort()`s without closing the database, process 2
+  reads the log, finds the lease held until its expiry and takes both leases at epoch 2,
+  and the test process then reads the same log and takes them at epoch 3. Also tested:
+  WAL and `synchronous = FULL` after open, a newer schema refused, two storages on one
+  file fencing each other, and out-of-range integers.
+- **CI.** Native clippy, tests and the minimum-Rust build already ran with
+  `--all-features`, which now includes `sqlite`. The wasm32 clippy and build use
+  `--features conformance` instead of `--all-features`. The plain wasm32 build is
+  unchanged.
