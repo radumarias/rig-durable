@@ -2274,3 +2274,6 @@ design:
   is frozen sends nothing newer, so a late effect then is not refused. The two-worker
   audit checks every effect's token: the epoch of its intent's take, and below the
   holder's for a late effect.
+- **The `browser` feature is `opfs` (owner finding 11, pending).** It names its
+  backend, `OpfsStorage`, as `sqlite` names `SqliteStorage`. The sections above keep the
+  old name where they record what an earlier row did.

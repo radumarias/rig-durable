@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-rig-durable = { path = "../..", features = ["browser"] }
+rig-durable = { path = "../..", features = ["opfs"] }
 # The scripted model: no network and no key.
 rig-agent = { version = "=0.47.2", default-features = false, features = ["test-utils"] }
 rig-core = { version = "=0.47.2", default-features = false }

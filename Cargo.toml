@@ -27,10 +27,10 @@ conformance = []
 sqlite = ["dep:rusqlite"]
 # A browser SQLite `Storage`, `rig_durable::OpfsStorage`, in OPFS through `sqlite-wasm-rs`.
 # `wasm32-unknown-unknown` only: enabling it on another target is a compile error.
-browser = ["dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs", "dep:futures-util"]
+opfs = ["dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs", "dep:futures-util"]
 
 [package.metadata.docs.rs]
-# Not `all-features`: docs.rs builds for a native target, where `browser` is an error.
+# Not `all-features`: docs.rs builds for a native target, where `opfs` is an error.
 features = ["conformance", "sqlite"]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -49,7 +49,7 @@ uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `bundled` builds SQLite from source, so that CI and users need no system SQLite. The
-# default `ffi-sqlite-wasm-rs` feature is for the browser backend, not this one.
+# default `ffi-sqlite-wasm-rs` feature is for the OPFS backend, not this one.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

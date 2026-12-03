@@ -71,13 +71,13 @@
 //! |---|---|---|
 //! | (none) | all | [`MemoryStorage`]: the log in memory, for tests and runs that need not survive the process |
 //! | `sqlite` | native only | `SqliteStorage`: a SQLite file, with a bundled SQLite |
-//! | `browser` | `wasm32-unknown-unknown` only | `OpfsStorage`: a SQLite file in the browser's Origin Private File System, in a dedicated Web Worker |
+//! | `opfs` | `wasm32-unknown-unknown` only | `OpfsStorage`: a SQLite file in the browser's Origin Private File System, in a dedicated Web Worker |
 //! | `conformance` | all | the `conformance` module: the suite that every [`Storage`] backend must pass |
 //!
-//! `sqlite` and `browser` are a compile error on the other target, so list the features
+//! `sqlite` and `opfs` are a compile error on the other target, so list the features
 //! instead of using `--all-features`. `OpfsStorage`'s docs are not on docs.rs, which
 //! builds for a native target; `cargo doc --target wasm32-unknown-unknown --features
-//! browser` builds them.
+//! opfs` builds them.
 //!
 //! # Starting, resuming and stopping
 //!
@@ -116,12 +116,12 @@ mod error;
 mod event;
 mod id;
 mod memory;
-#[cfg(all(feature = "browser", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "opfs", target_arch = "wasm32", target_os = "unknown"))]
 mod opfs;
 // The browser backend runs the native backend's SQL, so it builds this module too.
 #[cfg(any(
     all(feature = "sqlite", not(target_arch = "wasm32")),
-    all(feature = "browser", target_arch = "wasm32", target_os = "unknown")
+    all(feature = "opfs", target_arch = "wasm32", target_os = "unknown")
 ))]
 mod sqlite;
 mod storage;
@@ -133,11 +133,11 @@ compile_error!(
 );
 
 #[cfg(all(
-    feature = "browser",
+    feature = "opfs",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 compile_error!(
-    "the `browser` feature is the OPFS backend and builds for wasm32-unknown-unknown only; \
+    "the `opfs` feature is the OPFS backend and builds for wasm32-unknown-unknown only; \
      do not use `--all-features` on another target, list the features instead"
 );
 
@@ -158,7 +158,7 @@ pub use event::{
 };
 pub use id::{FencingToken, IdempotencyKey, RunId, RunIdError, Seq};
 pub use memory::{AppendFault, InjectedFault, MemoryStorage};
-#[cfg(all(feature = "browser", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "opfs", target_arch = "wasm32", target_os = "unknown"))]
 pub use opfs::OpfsStorage;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::SqliteStorage;

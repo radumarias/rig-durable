@@ -26,11 +26,11 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
-      # `sqlite` is native only and `browser` is wasm32 only, so each target lists its
+      # `sqlite` is native only and `opfs` is wasm32 only, so each target lists its
       # features instead of using `--all-features`.
       - run: cargo clippy --all-targets --features conformance,sqlite -- -D warnings
       - run: cargo clippy --all-targets --features conformance --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo clippy --all-targets --features conformance,browser --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --all-targets --features conformance,opfs --target wasm32-unknown-unknown -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -63,7 +63,7 @@ jobs:
       - run: cargo build --target wasm32-unknown-unknown
       # Not `--all-features`: `sqlite` is native only.
       - run: cargo build --target wasm32-unknown-unknown --features conformance
-      - run: cargo build --target wasm32-unknown-unknown --features conformance,browser
+      - run: cargo build --target wasm32-unknown-unknown --features conformance,opfs
 
   msrv:
     runs-on: ubuntu-latest
@@ -75,7 +75,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo +1.97.1 build --features conformance,sqlite
-      - run: cargo +1.97.1 build --target wasm32-unknown-unknown --features conformance,browser
+      - run: cargo +1.97.1 build --target wasm32-unknown-unknown --features conformance,opfs
 
   # The OPFS backend in headless Chromium: the conformance suite in a dedicated worker,
   # a reload, a browser restart, a second worker refused, and SIGKILL while appending. Also

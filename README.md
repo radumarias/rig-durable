@@ -53,7 +53,7 @@ Both use a scripted model, so they run offline and need no key.
   cargo run --example resume --features sqlite
   ```
 
-- [`examples/browser`](examples/browser), `wasm32`, `OpfsStorage` (`browser` feature): the
+- [`examples/browser`](examples/browser), `wasm32`, `OpfsStorage` (`opfs` feature): the
   same run in a dedicated Web Worker, with the log in the browser's Origin Private File
   System. `run.mjs` builds it and runs it in headless Chromium; it needs the
   `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.130 and Playwright (installed in
@@ -89,7 +89,7 @@ the plan.
 
 - `sqlite` feature, native targets: a SQLite file in WAL mode with `synchronous = FULL`.
   A commit that returned is on disk, also across a power cut.
-- `browser` feature, `wasm32` in a dedicated Web Worker: a SQLite file in the browser's
+- `opfs` feature, `wasm32-unknown-unknown` in a dedicated Web Worker: a SQLite file in the browser's
   Origin Private File System, with a rollback journal and `synchronous = FULL` (OPFS
   offers no WAL). In Chromium the log survives a reload, a browser restart and the
   browser being killed while it writes, with no acknowledged write lost. A power cut

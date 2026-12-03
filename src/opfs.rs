@@ -1,5 +1,5 @@
 //! A browser SQLite [`Storage`] in the Origin Private File System (design note, sections
-//! 12, 14 and 23). Enabled by the `browser` feature; built for `wasm32` only.
+//! 12, 14 and 23). Enabled by the `opfs` feature; built for `wasm32` only.
 //!
 //! It is the native backend's code, `SqliteStorage`, on SQLite compiled to Wasm by
 //! `sqlite-wasm-rs`, with its file in OPFS through the sync-access-handle pool VFS of
@@ -49,11 +49,11 @@ thread_local! {
 /// File System (OPFS), so that a run survives a reload of the page and a restart of the
 /// browser.
 ///
-/// With the `browser` feature, on `wasm32-unknown-unknown` only: the feature is a
+/// With the `opfs` feature, on `wasm32-unknown-unknown` only: the feature is a
 /// compile error on any other target. It is SQLite compiled to Wasm by `sqlite-wasm-rs`,
 /// running the native backend's SQL, with its file in OPFS through the sync-access-handle
 /// pool VFS of `sqlite-wasm-vfs`. Its docs are not on docs.rs, which builds for a native
-/// target: `cargo doc --target wasm32-unknown-unknown --features browser` builds them.
+/// target: `cargo doc --target wasm32-unknown-unknown --features opfs` builds them.
 ///
 /// **One dedicated worker.** OPFS sync access handles exist only in a dedicated Web
 /// Worker, so [`open`](Self::open) works only there, in a secure context (`https:` or
@@ -88,7 +88,7 @@ thread_local! {
 /// all. Errors from the browser are stringified into
 /// [`StorageError::Backend`], since a JavaScript value is neither `Send` nor an `Error`.
 #[derive(Clone, Debug)]
-#[cfg_attr(docsrs, doc(cfg(feature = "browser")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "opfs")))]
 pub struct OpfsStorage {
     inner: Rc<Opened>,
 }

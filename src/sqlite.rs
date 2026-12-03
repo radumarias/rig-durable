@@ -1,7 +1,7 @@
 //! A native SQLite [`Storage`], on `rusqlite` with a bundled SQLite (design note,
 //! sections 11, 12, 14 and 22). Enabled by the `sqlite` feature.
 //!
-//! The browser backend, [`OpfsStorage`](crate::OpfsStorage) with the `browser` feature,
+//! The browser backend, [`OpfsStorage`](crate::OpfsStorage) with the `opfs` feature,
 //! runs this same code on `wasm32`, with `rusqlite` on `sqlite-wasm-rs`, and only opens
 //! its connection differently (section 23).
 //!
@@ -36,7 +36,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keeps events and lease rows in a SQLite database file.
 ///
 /// With the `sqlite` feature, on native targets only: the feature is a compile error on
-/// `wasm32`, where `OpfsStorage` (feature `browser`) is the file-backed backend. SQLite
+/// `wasm32`, where `OpfsStorage` (feature `opfs`) is the file-backed backend. SQLite
 /// is bundled and built from source, so no system SQLite is needed. [`open`](Self::open)
 /// sets `journal_mode = WAL` and `synchronous = FULL`, so that `append` returns `Ok` only
 /// once its events are on disk, also across a power cut.
