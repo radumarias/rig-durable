@@ -7,6 +7,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures::channel::oneshot;
+
 use rig_agent::test_utils::{MockCompletionModel, MockTurn};
 use rig_agent::{Agent, AgentBuilder};
 use rig_core::completion::{AssistantContent, ToolAnnotations};
@@ -41,15 +43,39 @@ impl Transcript {
     }
 }
 
-/// How the first process "crashes": called once `append_to_note` has done its work, it
-/// makes the log refuse the next write.
-#[cfg(not(target_arch = "wasm32"))]
-pub type Crash = Arc<dyn Fn() + Send + Sync>;
+/// How the first process "crashes": once `append_to_note` has done its work, the tool
+/// tells the host and never returns, and the host drops the run's future. A dropped run
+/// is a crash at that point: the call's result is never written to the log.
+#[derive(Clone)]
+pub struct Crash(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
-/// How the first process "crashes". On `wasm32` a storage is not `Send`, and a tool need
-/// not be.
-#[cfg(target_arch = "wasm32")]
-pub type Crash = Arc<dyn Fn()>;
+impl Crash {
+    /// A crash, and the future the host waits on for it.
+    pub fn new() -> (Self, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(Arc::new(Mutex::new(Some(sender)))), receiver)
+    }
+
+    async fn now(&self) {
+        if let Some(sender) = self.0.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// An error and its sources, as one line: a `RunError` keeps the cause of a storage
+/// failure as its `source()`.
+pub fn chain(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
+}
 
 /// Reads the notes. Marked read-only, so a resume may run it again.
 pub struct SearchNotes(pub Transcript);
@@ -137,10 +163,9 @@ impl Tool for AppendToNote {
             args.text,
             key.map_or_else(|| "none".into(), |key| key.to_string())
         ));
-        // The effect is done. Make the next write to the log fail, so that the process
-        // dies before this call's result is stored. A real crash does the same.
+        // The effect is done. The process dies before this call's result is stored.
         if let Some(crash) = &self.crash {
-            crash();
+            crash.now().await;
         }
         Ok("ok".into())
     }

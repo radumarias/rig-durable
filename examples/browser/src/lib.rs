@@ -12,11 +12,10 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{ANSWER, PROMPT, Transcript, agent, first_model, second_model};
-use rig_core::tool::ToolContext;
-use rig_durable::{
-    AppendFault, DurableAgent, DurableOptions, OpfsStorage, RunError, RunId, RunInput,
-};
+use common::{ANSWER, Crash, PROMPT, Transcript, agent, chain, first_model, second_model};
+use futures::future::{Either, select};
+use rig_durable::rig_core::tool::ToolContext;
+use rig_durable::{DurableAgent, DurableOptions, OpfsStorage, RunId, RunInput};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(start)]
@@ -38,6 +37,10 @@ fn fail(message: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&message.to_string())
 }
 
+fn fail_with(error: &dyn std::error::Error) -> JsValue {
+    JsValue::from_str(&chain(error))
+}
+
 /// Starts run `run`, stops it after its first tool call has done its work and before the
 /// result is logged, then reopens the log and resumes the run. Returns the lines the
 /// example says, one per line.
@@ -49,46 +52,48 @@ pub async fn run_example(db: String, run: String) -> Result<String, JsValue> {
 
     say.say("start");
     {
-        let storage = OpfsStorage::open(&db).await.map_err(fail)?;
-        // On wasm32 one thread: a storage is not `Send`, and nothing needs it to be.
-        #[allow(clippy::arc_with_non_send_sync)]
-        let crash = {
-            let storage = storage.clone();
-            Arc::new(move || storage.fail_next_append(AppendFault::BeforeCommit)) as common::Crash
-        };
+        let storage = OpfsStorage::open(&db).await.map_err(|e| fail_with(&e))?;
+        let (crash, crashed) = Crash::new();
         let durable = DurableAgent::new(
             agent(first_model(), &appended, Some(crash), &say),
             storage,
             options(),
         )
-        .map_err(fail)?;
-        let stopped = durable
-            .start(run.clone(), RunInput::new(PROMPT), ToolContext::new())
-            .await;
-        match stopped {
-            Err(error @ RunError::Storage(_)) => say.say(format!("interrupted: {error}")),
-            other => return Err(fail(format!("expected an interrupted run: {other:?}"))),
+        .map_err(|e| fail_with(&e))?;
+        let started = durable.start(run.clone(), RunInput::new(PROMPT), ToolContext::new());
+        // The run's future is dropped once the tool has done its work, as a crash would
+        // drop it.
+        match select(Box::pin(started), crashed).await {
+            Either::Right(_) => {
+                say.say("interrupted: the process stopped after append_to_note ran")
+            }
+            Either::Left((result, _)) => {
+                return Err(fail(format!(
+                    "the run ended before the crash: {:?}",
+                    result.map_err(|error| chain(&error))
+                )));
+            }
         }
     }
 
     say.say("resume");
     // Everything of the first process is dropped, so this opens the file again.
-    let storage = OpfsStorage::open(&db).await.map_err(fail)?;
+    let storage = OpfsStorage::open(&db).await.map_err(|e| fail_with(&e))?;
     let durable = DurableAgent::new(
         agent(second_model(), &appended, None, &say),
         storage,
         options(),
     )
     .map_err(fail)?;
-    let open = durable.open_runs().await.map_err(fail)?;
+    let open = durable.open_runs().await.map_err(|e| fail_with(&e))?;
     say.say(format!("  open runs: {open:?}"));
     if !open.contains(&run) {
         return Err(fail("the interrupted run is not open"));
     }
     let response = durable
-        .resume(&run, ToolContext::new())
+        .resume(run, ToolContext::new())
         .await
-        .map_err(fail)?;
+        .map_err(|e| fail_with(&e))?;
     say.say(format!("answer: {}", response.output()));
 
     let appended = appended.load(Ordering::SeqCst);

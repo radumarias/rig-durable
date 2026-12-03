@@ -273,12 +273,14 @@ impl<S: Storage> DurableAgent<S> {
     /// run at that point, as a crash would. The run, and the renewal of its lease, move
     /// only while the stream is polled: a stream left unpolled for more than two thirds
     /// of `lease_ttl_ms` is a frozen worker, and another worker may take the run over.
+    ///
+    /// The stream is `Unpin`, so `StreamExt::next` works on it without pinning.
     pub fn stream(
         &self,
         id: RunId,
         input: RunInput,
         context: ToolContext,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         self.stream_new(id, input, context, self.agent.run_spec())
     }
 
@@ -312,10 +314,10 @@ impl<S: Storage> DurableAgent<S> {
     /// meanwhile, this stops with [`RunError::LeaseLost`] (design note, section 26).
     pub async fn resume(
         &self,
-        id: &RunId,
+        id: RunId,
         context: ToolContext,
     ) -> Result<PromptResponse, RunError> {
-        self.drive(id.clone(), Begin::Resume, context, None).await
+        self.drive(id, Begin::Resume, context, None).await
     }
 
     /// [`resume`](Self::resume) with the live model calls streamed, as
@@ -326,7 +328,7 @@ impl<S: Storage> DurableAgent<S> {
         &self,
         id: RunId,
         context: ToolContext,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         self.stream_drive(id, Begin::Resume, context)
     }
 
@@ -452,7 +454,7 @@ impl<S: Storage> DurableAgent<S> {
         input: RunInput,
         context: ToolContext,
         spec: RunSpec,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         let (input, spec) = (Box::new(input), Box::new(spec));
         self.stream_drive(id, Begin::Start { input, spec }, context)
     }
@@ -463,7 +465,7 @@ impl<S: Storage> DurableAgent<S> {
         id: RunId,
         begin: Begin,
         context: ToolContext,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         let (sender, mut receiver) = mpsc::unbounded();
         let mut drive = Some(Box::pin(self.drive(id, begin, context, Some(sender))));
         let mut result = None;

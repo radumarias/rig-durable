@@ -85,6 +85,7 @@ pub enum Acquired {
 
 /// An error from a [`Storage`] call.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StorageError {
     /// The lease row holds another owner or epoch.
     #[error("the run's lease was taken by another owner or epoch")]
@@ -98,9 +99,16 @@ pub enum StorageError {
     /// [`Storage::delete`] of a run whose last event is not `RunFinished`.
     #[error("the run is not finished")]
     NotFinished,
-    /// The backend failed.
-    #[error("storage backend: {0}")]
-    Backend(Box<dyn std::error::Error + Send + Sync>),
+    /// The backend failed. The backend's error is the `source()`.
+    #[error("the storage backend failed")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl StorageError {
+    /// A [`StorageError::Backend`] holding `error`.
+    pub fn backend(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        StorageError::Backend(error.into())
+    }
 }
 
 /// Where a run's events and its lease row are kept.
@@ -117,6 +125,12 @@ pub enum StorageError {
 ///
 /// The futures are `Send` on native targets and not on Wasm, as
 /// [`WasmBoxedFuture`](rig_core::wasm_compat::WasmBoxedFuture) is.
+///
+/// **Implementing a backend.** The trait is open, for backends outside this crate. A
+/// method added to it later comes with a default body when a safe default exists, and
+/// otherwise in a breaking release. The impl for `Arc<S>` forwards every method, so an
+/// `Arc` of a backend behaves as the backend; a backend that wraps another should
+/// forward every method too, defaults included.
 pub trait Storage: WasmCompatSend + WasmCompatSync {
     /// Appends `events` as `after + 1 ..` in one transaction, if the lease row holds
     /// `fence` and the run's last seq is `after`. When this returns `Ok`, the events are

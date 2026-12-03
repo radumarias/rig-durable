@@ -12,7 +12,8 @@ rig-durable = { version = "0.0.1", features = ["sqlite"] }
 ```
 
 Build a Rig agent as usual, wrap it in a `DurableAgent` over a `Storage`, and give each run
-an id of your choice:
+an id of your choice. The Rig crates this build pins are re-exported as
+`rig_durable::rig_core` and `rig_durable::rig_agent`.
 
 ```rust
 let durable = DurableAgent::new(agent, SqliteStorage::open("runs.db")?, DurableOptions::default())?;
@@ -27,7 +28,7 @@ After a crash, start the process again over the same file and continue what was 
 
 ```rust
 for run in durable.open_runs().await? {
-    durable.resume(&run, ToolContext::new()).await?;
+    durable.resume(run, ToolContext::new()).await?;
 }
 ```
 
@@ -36,6 +37,9 @@ is sent again. A tool call that was cut off is not run again, unless the tool is
 read-only or idempotent: the model is told that it was interrupted and may or may not have
 taken effect. A tool finds the call's `IdempotencyKey` in its `ToolContext`, the same on
 every attempt, to pass to a service that deduplicates.
+
+A `RunError` keeps the cause of a storage failure as its `source()`, not in its message:
+print the chain, with `anyhow`'s `{:#}` or by walking `source()`.
 
 ## Examples
 
@@ -68,6 +72,18 @@ Pre-release. `DurableAgent` records and drives runs, and resumes a run that a cr
 `suspend` stopped. A worker renews its run's lease while it drives the run, and a second
 worker takes the run over only once the lease has lapsed. See [TASKS.md](TASKS.md) for
 the plan.
+
+## Versions and stability
+
+- Each release pins one exact Rig version (`rig-core` and `rig-agent` `=0.47.2`), whose
+  types are in this crate's API and in its log. A project that needs another Rig version
+  fails to resolve. Upgrading Rig is a new minor release, and its changelog says whether
+  unfinished runs carry over.
+- A build reads the logs of older builds. An older build refuses a newer log and leaves
+  it untouched.
+- The form of an `IdempotencyKey` and the context keys tools read are stable.
+- A conformance case is added or tightened only in a minor release.
+- The minimum supported Rust version, 1.97.1, is raised only in a minor release.
 
 ## Where the log is kept
 

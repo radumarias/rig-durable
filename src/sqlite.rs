@@ -8,23 +8,6 @@
 //! The log is a file that survives the process. Opening it sets `journal_mode = WAL` and
 //! `synchronous = FULL`, so that `append` returns `Ok` only once its events are on disk,
 //! also across a power cut (owner decision 3, section 18).
-//!
-//! ```
-//! use rig_durable::{Acquired, Seq, SqliteStorage, Storage};
-//!
-//! # let dir = std::env::temp_dir().join(format!("rig-durable-doc-{}", std::process::id()));
-//! # std::fs::create_dir_all(&dir).unwrap();
-//! # let path = dir.join("runs.db");
-//! futures::executor::block_on(async {
-//!     let storage = SqliteStorage::open(&path).unwrap();
-//!     let run = rig_durable::RunId::new("chat-1").unwrap();
-//!     let Acquired::Taken(lease) = storage.acquire(&run, "worker", 30_000, 0, false).await.unwrap()
-//!     else { unreachable!() };
-//!     assert_eq!(storage.load(&run, Seq::ZERO).await.unwrap(), []);
-//!     assert_eq!(lease.fence.epoch, 1);
-//! });
-//! # std::fs::remove_dir_all(&dir).unwrap();
-//! ```
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -50,7 +33,30 @@ const SCHEMA_VERSION: i64 = 1;
 /// process, or a second `SqliteStorage` on the same file, may hold it for a commit.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Keeps events and lease rows in a SQLite database.
+/// Keeps events and lease rows in a SQLite database file.
+///
+/// With the `sqlite` feature, on native targets only: the feature is a compile error on
+/// `wasm32`, where `OpfsStorage` (feature `browser`) is the file-backed backend. SQLite
+/// is bundled and built from source, so no system SQLite is needed. [`open`](Self::open)
+/// sets `journal_mode = WAL` and `synchronous = FULL`, so that `append` returns `Ok` only
+/// once its events are on disk, also across a power cut.
+///
+/// ```
+/// use rig_durable::{Acquired, Seq, SqliteStorage, Storage};
+///
+/// # let dir = std::env::temp_dir().join(format!("rig-durable-doc-{}", std::process::id()));
+/// # std::fs::create_dir_all(&dir).unwrap();
+/// # let path = dir.join("runs.db");
+/// futures::executor::block_on(async {
+///     let storage = SqliteStorage::open(&path).unwrap();
+///     let run = rig_durable::RunId::new("chat-1").unwrap();
+///     let Acquired::Taken(lease) = storage.acquire(&run, "worker", 30_000, 0, false).await.unwrap()
+///     else { unreachable!() };
+///     assert_eq!(storage.load(&run, Seq::ZERO).await.unwrap(), []);
+///     assert_eq!(lease.fence.epoch, 1);
+/// });
+/// # std::fs::remove_dir_all(&dir).unwrap();
+/// ```
 ///
 /// **Threads.** The `Connection` is `Send` but not `Sync`, so it sits in a `Mutex` and
 /// every call takes the lock for the whole of its work. A call does that work, one
@@ -72,6 +78,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// An integer that does not fit SQLite's signed 64 bits, such as a `now_ms` past
 /// `i64::MAX`, is refused with [`StorageError::Backend`].
 #[derive(Clone, Debug)]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
 pub struct SqliteStorage {
     inner: Arc<Inner>,
 }
@@ -79,7 +86,7 @@ pub struct SqliteStorage {
 #[derive(Debug)]
 struct Inner {
     conn: Mutex<Connection>,
-    /// The fault for the next append, set by [`SqliteStorage::fail_next_append`].
+    /// The fault for the next append, set through `conformance::AppendFaults`.
     fault: Mutex<Option<AppendFault>>,
 }
 
@@ -169,13 +176,13 @@ impl SqliteStorage {
     }
 
     /// Makes the next [`append`](Storage::append) call on this storage, or any clone,
-    /// fail with `fault`, as [`MemoryStorage::fail_append`](crate::MemoryStorage::fail_append)
-    /// does, for kill tests. The error is a [`StorageError::Backend`] holding an
+    /// fail with `fault`. The error is a [`StorageError::Backend`] holding an
     /// [`InjectedFault`]. With [`AppendFault::BeforeCommit`] the events are written into
     /// the transaction and it is rolled back, and the fault replaces whatever error the
     /// append would have reported. With [`AppendFault::AfterCommit`] the append commits
     /// and then fails; a fenced or conflicting append reports that error instead.
-    pub fn fail_next_append(&self, fault: AppendFault) {
+    #[cfg(any(test, feature = "conformance"))]
+    pub(crate) fn set_fault(&self, fault: AppendFault) {
         *self
             .inner
             .fault
@@ -513,7 +520,11 @@ impl Storage for SqliteStorage {
 
 #[cfg(any(test, feature = "conformance"))]
 impl crate::conformance::AppendFaults for SqliteStorage {
+    /// Fails the next append on this storage or any clone. With
+    /// [`AppendFault::BeforeCommit`] the events are written into the transaction and it
+    /// is rolled back; with [`AppendFault::AfterCommit`] the append commits and then
+    /// fails, unless it is fenced or conflicts, which it then reports instead.
     fn fail_next_append(&self, fault: AppendFault) {
-        SqliteStorage::fail_next_append(self, fault);
+        self.set_fault(fault);
     }
 }

@@ -17,7 +17,6 @@ use sqlite_wasm_rs::vfs::VfsFilesManager;
 use sqlite_wasm_vfs::sahpool::{self, OpfsSAHPoolCfgBuilder};
 
 use crate::id::{RunId, Seq};
-use crate::memory::AppendFault;
 use crate::sqlite::SqliteStorage;
 use crate::storage::{Acquired, Fence, Lease, NewEvent, Storage, StorageError, StoredEvent};
 
@@ -49,6 +48,12 @@ thread_local! {
 /// Keeps events and lease rows in a SQLite database in the browser's Origin Private
 /// File System (OPFS), so that a run survives a reload of the page and a restart of the
 /// browser.
+///
+/// With the `browser` feature, on `wasm32-unknown-unknown` only: the feature is a
+/// compile error on any other target. It is SQLite compiled to Wasm by `sqlite-wasm-rs`,
+/// running the native backend's SQL, with its file in OPFS through the sync-access-handle
+/// pool VFS of `sqlite-wasm-vfs`. Its docs are not on docs.rs, which builds for a native
+/// target: `cargo doc --target wasm32-unknown-unknown --features browser` builds them.
 ///
 /// **One dedicated worker.** OPFS sync access handles exist only in a dedicated Web
 /// Worker, so [`open`](Self::open) works only there, in a secure context (`https:` or
@@ -83,6 +88,7 @@ thread_local! {
 /// all. Errors from the browser are stringified into
 /// [`StorageError::Backend`], since a JavaScript value is neither `Send` nor an `Error`.
 #[derive(Clone, Debug)]
+#[cfg_attr(docsrs, doc(cfg(feature = "browser")))]
 pub struct OpfsStorage {
     inner: Rc<Opened>,
 }
@@ -170,16 +176,6 @@ impl OpfsStorage {
         });
         Ok(Self { inner })
     }
-
-    /// Makes the next [`append`](Storage::append) on this database fail with `fault`,
-    /// for kill tests, as `SqliteStorage::fail_next_append` does natively. The error is
-    /// a [`StorageError::Backend`] holding an [`InjectedFault`](crate::InjectedFault).
-    /// With [`AppendFault::BeforeCommit`] the events are written into the transaction
-    /// and it is rolled back; with [`AppendFault::AfterCommit`] the append commits and
-    /// then fails.
-    pub fn fail_next_append(&self, fault: AppendFault) {
-        self.inner.sql.fail_next_append(fault);
-    }
 }
 
 impl Storage for OpfsStorage {
@@ -236,7 +232,11 @@ impl Storage for OpfsStorage {
 
 #[cfg(any(test, feature = "conformance"))]
 impl crate::conformance::AppendFaults for OpfsStorage {
-    fn fail_next_append(&self, fault: AppendFault) {
-        OpfsStorage::fail_next_append(self, fault);
+    /// Fails the next append on this database, as the native backend does: with
+    /// [`AppendFault::BeforeCommit`](crate::AppendFault::BeforeCommit) the events are written into the transaction and it
+    /// is rolled back; with [`AppendFault::AfterCommit`](crate::AppendFault::AfterCommit) the append commits and then
+    /// fails.
+    fn fail_next_append(&self, fault: crate::AppendFault) {
+        self.inner.sql.set_fault(fault);
     }
 }

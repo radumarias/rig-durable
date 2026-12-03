@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// Names one run. Chosen by the caller, so that a retried "start" finds the same run.
 ///
-/// 1 to 128 bytes, no `/`. The rule is checked when the id is built and when it is
-/// deserialised.
+/// 1 to 128 bytes, no `/` and no control character. The rule is checked when the id is
+/// built and when it is deserialised.
 ///
 /// ```
 /// use rig_durable::RunId;
@@ -22,6 +22,7 @@ pub struct RunId(String);
 
 /// Why a string is not a [`RunId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RunIdError {
     /// The id is empty.
     #[error("a run id cannot be empty")]
@@ -32,6 +33,10 @@ pub enum RunIdError {
     /// The id contains `/`, which separates the parts of an [`IdempotencyKey`].
     #[error("a run id cannot contain '/'")]
     ContainsSlash,
+    /// The id contains a control character, such as a line break: it is the head of an
+    /// [`IdempotencyKey`], which tools put into headers and logs.
+    #[error("a run id cannot contain a control character")]
+    ControlCharacter,
 }
 
 impl RunId {
@@ -47,6 +52,8 @@ impl RunId {
             Err(RunIdError::TooLong(id.len()))
         } else if id.contains('/') {
             Err(RunIdError::ContainsSlash)
+        } else if id.chars().any(char::is_control) {
+            Err(RunIdError::ControlCharacter)
         } else {
             Ok(Self(id))
         }
@@ -126,7 +133,16 @@ impl fmt::Display for Seq {
 ///
 /// Display form: `{run}/{turn}/{index}`. A tool finds it in its
 /// [`ToolContext`](rig_core::tool::ToolContext) under
-/// [`KEY`](rig_core::tool::ContextValue::KEY).
+/// [`KEY`](rig_core::tool::ContextValue::KEY), `rig_durable.idempotency_key`.
+///
+/// **Stable.** The Display form, the context key and the JSON form do not change across
+/// versions, so a newer build that runs a call again gives the key the first attempt
+/// had. Fields are only ever added, and unknown fields are ignored when the key is read
+/// from a context, so a tool built against an older version still reads it.
+///
+/// A key whose run id is not ASCII is not a valid HTTP header value
+/// (`http::HeaderValue::from_str` refuses it), and some services cap idempotency keys at
+/// 64 characters; a tool may then pass a hash of the Display form.
 ///
 /// The key names one call, and two attempts of a call that is safe to repeat may run
 /// at the same time: a worker frozen while it ran one can wake after another worker ran
@@ -135,7 +151,6 @@ impl fmt::Display for Seq {
 /// call from a frozen worker (design note, section 26; fencing the effect itself is
 /// [issue #25](https://github.com/radumarias/rig-durable/issues/25)).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IdempotencyKey {
     /// The run of the call.
     pub run: RunId,
@@ -163,6 +178,9 @@ mod tests {
     fn run_id_rules() {
         assert_eq!(RunId::new(""), Err(RunIdError::Empty));
         assert_eq!(RunId::new("a/b"), Err(RunIdError::ContainsSlash));
+        assert_eq!(RunId::new("a\nb"), Err(RunIdError::ControlCharacter));
+        assert_eq!(RunId::new("a\u{7f}"), Err(RunIdError::ControlCharacter));
+        assert!(RunId::new("chat é 1").is_ok());
         assert_eq!(RunId::new("x".repeat(129)), Err(RunIdError::TooLong(129)));
         assert!(RunId::new("x".repeat(128)).is_ok());
     }
@@ -174,6 +192,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&id).unwrap(), "\"r1\"");
         assert!(serde_json::from_str::<RunId>("\"a/b\"").is_err());
         assert!(serde_json::from_str::<RunId>("\"\"").is_err());
+        assert!(serde_json::from_str::<RunId>("\"a\\tb\"").is_err());
     }
 
     #[test]

@@ -659,7 +659,7 @@ impl Process<'_> {
             context.insert(Worker(index)).unwrap();
             if mode == Mode::Unary {
                 return if open {
-                    agent.resume(&world.id, context).await
+                    agent.resume(world.id.clone(), context).await
                 } else {
                     agent.start(world.id.clone(), world.input(), context).await
                 };
@@ -1489,6 +1489,7 @@ pub fn normalize(events: &[Event], strip_failed: bool, outcomes: bool) -> Vec<Va
                 interrupted.attempt = tool_numbers[&key];
             }
             Event::RunStarted(_) | Event::RunFinished(_) => {}
+            other => panic!("an event kind the oracle does not know: {}", other.kind()),
         }
         let mut value = json(&event);
         if !outcomes {
@@ -1592,6 +1593,7 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
                 ensure(i == last, at("`RunFinished` not last"))?;
                 ensure(open.is_none(), at("finished with a call open"))?;
             }
+            _ => return Err(at("an event kind the grammar does not know")),
         }
     }
     ensure(rerun.is_none(), "a call to run again was not".into())

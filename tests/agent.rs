@@ -781,7 +781,7 @@ fn runs_are_send() {
     .unwrap();
     send(&agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
     send(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
-    send(&agent.resume(&r1(), ToolContext::new()));
+    send(&agent.resume(r1(), ToolContext::new()));
     send(&agent.resume_stream(r1(), ToolContext::new()));
     send(&agent.suspend(&r1()));
     send(&agent.abandon(&r1(), "gone"));
@@ -791,4 +791,52 @@ fn runs_are_send() {
         .stream(r1(), RunInput::new(PROMPT), ToolContext::new())
         .boxed();
     let _ = agent.resume_stream(r1(), ToolContext::new()).boxed();
+
+    // The streams are `Unpin`: `next()` needs no pinning.
+    fn unpin<T: Unpin>(_: &T) {}
+    unpin(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    unpin(&agent.resume_stream(r1(), ToolContext::new()));
+
+    // A host shares one value across tasks.
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<DurableAgent<MemoryStorage>>();
+    send_sync::<DurableAgent<Arc<dyn Storage>>>();
+
+    // The futures stay `Send` over a shared, type-erased storage.
+    let shared: DurableAgent<Arc<dyn Storage>> = DurableAgent::new(
+        section8_agent(section8_model(), &Probe::default()),
+        Arc::new(MemoryStorage::new()) as Arc<dyn Storage>,
+        DurableOptions::default(),
+    )
+    .unwrap();
+    send(&shared.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&shared.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&shared.resume(r1(), ToolContext::new()));
+    send(&shared.resume_stream(r1(), ToolContext::new()));
+    send(&shared.abandon(&r1(), "gone"));
+
+    // The errors go into `anyhow` and `Box<dyn Error + Send + Sync>`.
+    fn error<T: std::error::Error + Send + Sync + 'static>() {}
+    error::<RunError>();
+    error::<BuildError>();
+    error::<rig_durable::StorageError>();
+    error::<rig_durable::DecodeError>();
+    error::<rig_durable::RunIdError>();
+}
+
+#[cfg(all(feature = "sqlite", not(target_family = "wasm")))]
+#[test]
+fn sqlite_runs_are_send() {
+    fn send<T: Send>(_: &T) {}
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<DurableAgent<rig_durable::SqliteStorage>>();
+    let agent = DurableAgent::new(
+        section8_agent(section8_model(), &Probe::default()),
+        rig_durable::SqliteStorage::open_in_memory().unwrap(),
+        DurableOptions::default(),
+    )
+    .unwrap();
+    send(&agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&agent.resume(r1(), ToolContext::new()));
+    send(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
 }

@@ -2230,3 +2230,25 @@ and a storage that sets the expiry half a TTL from `now`. Points 1 and 5 catch t
 | 4 | The oracle was skipped silently when no take returned the run's end | The frozen matrix, T3 and T4 assert that one did; the audit counts `append_to_note` per key, in place of the abandon matrix's own count |
 | 5 | `LeaseLost` from a renewal counted `None` answers, not takes that stopped | After a renewal's `None` or a fenced append, the audit fails on any later append or effect of that take |
 | 6 | Docs: `now` read before the renewal; a `renew` that never returns; issue #25; section 24's "beside each step" | 26.1, the `Storage` docs, 26.6, Q2, and section 24's table; [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25) cited in 26.6 and in the docs of `IdempotencyKey` and `ToolReplay::Unsafe` |
+
+## 27. Changes made by D-11
+
+Row D-11: "API review before the first release: naming, what is public, error types,
+feature flags, semver hazards". The findings, the advisor's review of them and the
+outcome of each are in [api-review-0.1.md](api-review-0.1.md). What changed in the
+design:
+
+- **A crash in the examples is a dropped future.** The backends' fault injection is
+  only behind the `conformance` feature, through `conformance::AppendFaults`; the
+  examples drop the run's future once the tool has done its work (section 14).
+- **`resume` takes the `RunId`**, as `start`, `stream` and `resume_stream` do, and both
+  streams are `Unpin`.
+- **Run ids** refuse control characters too (section 3).
+- **Errors.** A wrapped error is the `source()` and is not repeated in the message.
+  `StorageError::Backend`'s message is "the storage backend failed".
+- **Growth.** The enums users match and the event structs are `#[non_exhaustive]`; the
+  types a backend builds are not (section 12).
+- **Context values** do not refuse unknown fields, so a tool built against an older
+  version reads a value that gained a field.
+- **The browser backend** is gated on `wasm32-unknown-unknown` (`target_os = "unknown"`)
+  in the code and in `Cargo.toml` alike.

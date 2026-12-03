@@ -13,6 +13,10 @@
 //! in, as [`Storage`] asks; the one real-time fact it relies on is that the Unix epoch
 //! is past. A case never panics; a backend that panics fails the test that runs it.
 //!
+//! The suite is a promise to backend authors: a case is added to [`Case::ALL`], or
+//! tightened, only in a minor release (in 0.x, `0.1` to `0.2`), and the changelog names
+//! it.
+//!
 //! ```
 //! use rig_durable::{MemoryStorage, conformance};
 //!
@@ -159,6 +163,7 @@ impl fmt::Display for Case {
 
 /// A case the backend failed, and what was wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Failure {
     /// The failed case.
     pub case: Case,
@@ -169,6 +174,7 @@ pub struct Failure {
 /// The result of [`run`] or [`run_with_faults`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
+#[non_exhaustive]
 pub struct Report {
     /// The cases passed, in the order they ran.
     pub passed: Vec<Case>,
