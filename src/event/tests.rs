@@ -99,6 +99,7 @@ fn samples() -> Vec<Event> {
             model: ModelRef::new("default"),
             versions: Versions::current(),
             start: "0123456789abcdef0123456789abcdef".to_owned(),
+            fork: None,
         }),
         Event::RunResumed(RunResumed {
             owner: "worker-1".to_owned(),
@@ -500,4 +501,88 @@ fn versions_name_the_pinned_rig_agent() {
         Versions::current().rig_run_format,
         rig_agent::run::RUN_FORMAT
     );
+}
+
+/// The JSON of `samples()`'s `RunStarted`, as stored in `format`.
+fn run_started_body() -> Value {
+    serde_json::from_str(&samples()[0].encode(0).unwrap().body).unwrap()
+}
+
+#[test]
+fn format_2_writes_fork_and_requires_it() {
+    let mut body = run_started_body();
+    assert_eq!(body["fork"], Value::Null);
+    let row = stored(LOG_FORMAT, kind::RUN_STARTED, body.clone());
+    let Event::RunStarted(started) = row.decode().unwrap() else {
+        panic!()
+    };
+    assert_eq!(started.fork, None);
+
+    // An origin round-trips.
+    let origin = ForkOrigin::new(crate::RunId::new("source").unwrap(), "f".repeat(32), 2);
+    body["fork"] = serde_json::to_value(&origin).unwrap();
+    assert_eq!(
+        body["fork"],
+        json!({"run": "source", "start": "f".repeat(32), "turn": 2})
+    );
+    let Event::RunStarted(started) = stored(LOG_FORMAT, kind::RUN_STARTED, body.clone())
+        .decode()
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(started.fork, Some(origin));
+
+    // Format 2 always writes the key: a body without it is refused.
+    body.as_object_mut().unwrap().remove("fork");
+    assert!(matches!(
+        stored(LOG_FORMAT, kind::RUN_STARTED, body).decode(),
+        Err(DecodeError::Json { .. })
+    ));
+    // An origin with an unknown field is refused.
+    let mut body = run_started_body();
+    body["fork"] = json!({"run": "source", "start": "f".repeat(32), "turn": 2, "more": 1});
+    assert!(
+        stored(LOG_FORMAT, kind::RUN_STARTED, body)
+            .decode()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_format_1_run_started_is_upcast_with_no_fork() {
+    let mut body = run_started_body();
+    body.as_object_mut().unwrap().remove("fork");
+    let Event::RunStarted(started) = stored(1, kind::RUN_STARTED, body.clone()).decode().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(started.fork, None);
+    assert_eq!(started.start, "0123456789abcdef0123456789abcdef");
+    // Format 1 had no `fork`: a format 1 body that holds one is refused.
+    body["fork"] = Value::Null;
+    assert!(matches!(
+        stored(1, kind::RUN_STARTED, body).decode(),
+        Err(DecodeError::Json { .. })
+    ));
+    // Every other kind reads the same in both formats.
+    for event in samples().iter().skip(1) {
+        let new = event.encode(0).unwrap();
+        let v1 = StoredEvent {
+            format: 1,
+            ..StoredEvent::from_new(Seq::new(4), &new)
+        };
+        assert_eq!(
+            serde_json::to_value(v1.decode().unwrap()).unwrap(),
+            serde_json::to_value(event).unwrap()
+        );
+    }
+}
+
+#[test]
+fn every_kind_has_its_constant() {
+    for event in samples() {
+        assert_eq!(kind::of(event.kind()), Some(event.kind()));
+    }
+    assert_eq!(kind::of("run_paused"), None);
 }

@@ -1,0 +1,189 @@
+{
+  "commit": "993d13c",
+  "continued": {
+    "answer": "I could not confirm that the link was added to Trip plan.",
+    "tools": []
+  },
+  "flaky": true,
+  "mode": "unary",
+  "rig_durable": "0.1.0",
+  "rows": [
+    {
+      "at_ms": 0,
+      "body": "{\"type\":\"run_started\",\"prompt\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find my notes on Lisbon and add a link to them in Trip plan\"}]},\"history\":[],\"spec\":{\"preamble\":\"You keep the user's notes.\",\"static_context\":[],\"additional_params\":null,\"max_tokens\":null,\"temperature\":null,\"tool_choice\":null,\"max_turns\":4,\"max_invalid_tool_call_retries\":0,\"max_consecutive_malformed_tool_calls\":null,\"output_schema\":null,\"output_mode\":\"Auto\",\"output_tool_name\":null,\"output_tool_description\":null,\"augment_output_preamble\":true,\"unhandled_invalid_tool_call\":\"fail\",\"accept_unknown_finish_reasons\":false},\"options\":{\"restart_limit\":5,\"model_retry\":{\"max_attempts\":3,\"base_delay_ms\":1000,\"max_delay_ms\":30000},\"tool_replay\":{}},\"model\":\"default\",\"versions\":{\"rig_durable\":\"0.1.0\",\"rig_agent\":\"0.47.2\",\"rig_run_format\":7},\"start\":\"ee4baa92dcac4b709b564ac5e0db4c0b\"}",
+      "format": 1,
+      "kind": "run_started",
+      "seq": 1
+    },
+    {
+      "at_ms": 10000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":1,\"attempt\":1,\"model\":\"default\",\"request\":{\"request\":{\"model\":null,\"chat_history\":[{\"role\":\"system\",\"content\":\"You keep the user's notes.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find my notes on Lisbon and add a link to them in Trip plan\"}]}],\"documents\":[],\"tools\":[{\"name\":\"search_notes\",\"description\":\"Search the notes\",\"parameters\":{\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"append_to_note\",\"description\":\"Append text to a note\",\"parameters\":{\"properties\":{\"note\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"note\",\"text\"],\"type\":\"object\"}}],\"temperature\":null,\"max_tokens\":null,\"tool_choice\":null,\"additional_params\":null,\"output_schema\":null},\"output_mode\":\"Native\",\"policy\":{\"executable\":[\"append_to_note\",\"search_notes\"],\"tool_choice\":null,\"output_tool\":null}}}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 2
+    },
+    {
+      "at_ms": 30000,
+      "body": "{\"type\":\"model_call_finished\",\"turn\":1,\"attempt\":1,\"outcome\":{\"failed\":{\"kind\":\"provider_response\",\"retryable\":true,\"message\":\"ProviderResponseError: status 503 Service Unavailable: overloaded (request id: req-1)\",\"code\":null,\"http_status\":503,\"refusal\":false,\"source_chain\":[],\"request_id\":\"req-1\",\"provider_response\":{\"status\":503,\"body\":\"overloaded\",\"provider_request_id\":\"req-1\"}}}}",
+      "format": 1,
+      "kind": "model_call_finished",
+      "seq": 3
+    },
+    {
+      "at_ms": 41000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":1,\"attempt\":2,\"model\":\"default\",\"request\":null}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 4
+    },
+    {
+      "at_ms": 51000,
+      "body": "{\"type\":\"model_call_finished\",\"turn\":1,\"attempt\":2,\"outcome\":{\"answered\":{\"head\":{\"content\":[],\"origin\":{\"api\":\"mock.script\",\"provider\":\"mock\",\"model\":\"mock-model\"},\"stop\":\"tool_use\"},\"choice\":[{\"type\":\"toolcall\",\"id\":{\"provider\":\"call-1\"},\"function\":{\"name\":\"search_notes\",\"arguments\":{\"query\":\"Lisbon\"}}}],\"usage\":{},\"policy\":{\"executable\":[\"append_to_note\",\"search_notes\"],\"tool_choice\":null,\"output_tool\":null},\"finish_reason\":null,\"raw\":{\"choice\":[{\"function\":{\"arguments\":{\"query\":\"Lisbon\"},\"name\":\"search_notes\"},\"id\":{\"provider\":\"call-1\"},\"type\":\"toolcall\"}],\"finish_reason\":null,\"provider_request_id\":null,\"response_id\":null,\"usage\":{}}}}}",
+      "format": 1,
+      "kind": "model_call_finished",
+      "seq": 5
+    },
+    {
+      "at_ms": 61000,
+      "body": "{\"type\":\"tool_call_started\",\"turn\":1,\"index\":0,\"attempt\":1,\"call_id\":{\"provider\":\"call-1\"},\"name\":\"search_notes\",\"args\":\"{\\\"query\\\":\\\"Lisbon\\\"}\",\"replay\":\"safe\"}",
+      "format": 1,
+      "kind": "tool_call_started",
+      "seq": 6
+    },
+    {
+      "at_ms": 101000,
+      "body": "{\"type\":\"run_resumed\",\"owner\":\"ec0a39c0-4929-44f0-a20e-dd499dafb95d\",\"epoch\":2}",
+      "format": 1,
+      "kind": "run_resumed",
+      "seq": 7
+    },
+    {
+      "at_ms": 111000,
+      "body": "{\"type\":\"tool_call_interrupted\",\"turn\":1,\"index\":0,\"attempt\":1,\"answer\":null}",
+      "format": 1,
+      "kind": "tool_call_interrupted",
+      "seq": 8
+    },
+    {
+      "at_ms": 111000,
+      "body": "{\"type\":\"tool_call_started\",\"turn\":1,\"index\":0,\"attempt\":2,\"call_id\":{\"provider\":\"call-1\"},\"name\":\"search_notes\",\"args\":\"{\\\"query\\\":\\\"Lisbon\\\"}\",\"replay\":\"safe\"}",
+      "format": 1,
+      "kind": "tool_call_started",
+      "seq": 9
+    },
+    {
+      "at_ms": 121000,
+      "body": "{\"type\":\"tool_call_finished\",\"turn\":1,\"index\":0,\"attempt\":2,\"outcome\":{\"returned\":{\"status\":\"success\",\"value\":[{\"type\":\"json\",\"value\":[\"Lisbon trip\",\"Lisbon food\"]}]}}}",
+      "format": 1,
+      "kind": "tool_call_finished",
+      "seq": 10
+    },
+    {
+      "at_ms": 131000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":2,\"attempt\":1,\"model\":\"default\",\"request\":{\"request\":{\"model\":null,\"chat_history\":[{\"role\":\"system\",\"content\":\"You keep the user's notes.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find my notes on Lisbon and add a link to them in Trip plan\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"toolcall\",\"id\":{\"provider\":\"call-1\"},\"function\":{\"name\":\"search_notes\",\"arguments\":{\"query\":\"Lisbon\"}}}],\"origin\":{\"api\":\"mock.script\",\"provider\":\"mock\",\"model\":\"mock-model\"},\"stop\":\"tool_use\"},{\"role\":\"user\",\"content\":[{\"type\":\"toolresult\",\"call\":{\"provider\":\"call-1\"},\"name\":\"search_notes\",\"content\":[{\"type\":\"json\",\"value\":[\"Lisbon trip\",\"Lisbon food\"]}]}]}],\"documents\":[],\"tools\":[{\"name\":\"search_notes\",\"description\":\"Search the notes\",\"parameters\":{\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"append_to_note\",\"description\":\"Append text to a note\",\"parameters\":{\"properties\":{\"note\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"note\",\"text\"],\"type\":\"object\"}}],\"temperature\":null,\"max_tokens\":null,\"tool_choice\":null,\"additional_params\":null,\"output_schema\":null},\"output_mode\":\"Native\",\"policy\":{\"executable\":[\"append_to_note\",\"search_notes\"],\"tool_choice\":null,\"output_tool\":null}}}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 11
+    },
+    {
+      "at_ms": 151000,
+      "body": "{\"type\":\"model_call_finished\",\"turn\":2,\"attempt\":1,\"outcome\":{\"failed\":{\"kind\":\"provider_response\",\"retryable\":true,\"message\":\"ProviderResponseError: status 503 Service Unavailable: overloaded (request id: req-1)\",\"code\":null,\"http_status\":503,\"refusal\":false,\"source_chain\":[],\"request_id\":\"req-1\",\"provider_response\":{\"status\":503,\"body\":\"overloaded\",\"provider_request_id\":\"req-1\"}}}}",
+      "format": 1,
+      "kind": "model_call_finished",
+      "seq": 12
+    },
+    {
+      "at_ms": 162000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":2,\"attempt\":2,\"model\":\"default\",\"request\":null}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 13
+    },
+    {
+      "at_ms": 172000,
+      "body": "{\"type\":\"model_call_finished\",\"turn\":2,\"attempt\":2,\"outcome\":{\"answered\":{\"head\":{\"content\":[],\"origin\":{\"api\":\"mock.script\",\"provider\":\"mock\",\"model\":\"mock-model\"},\"stop\":\"tool_use\"},\"choice\":[{\"type\":\"toolcall\",\"id\":{\"provider\":\"call-2\"},\"function\":{\"name\":\"append_to_note\",\"arguments\":{\"note\":\"Trip plan\",\"text\":\"See [[Lisbon trip]] and [[Lisbon food]].\"}}}],\"usage\":{},\"policy\":{\"executable\":[\"append_to_note\",\"search_notes\"],\"tool_choice\":null,\"output_tool\":null},\"finish_reason\":null,\"raw\":{\"choice\":[{\"function\":{\"arguments\":{\"note\":\"Trip plan\",\"text\":\"See [[Lisbon trip]] and [[Lisbon food]].\"},\"name\":\"append_to_note\"},\"id\":{\"provider\":\"call-2\"},\"type\":\"toolcall\"}],\"finish_reason\":null,\"provider_request_id\":null,\"response_id\":null,\"usage\":{}}}}}",
+      "format": 1,
+      "kind": "model_call_finished",
+      "seq": 14
+    },
+    {
+      "at_ms": 182000,
+      "body": "{\"type\":\"tool_call_started\",\"turn\":2,\"index\":0,\"attempt\":1,\"call_id\":{\"provider\":\"call-2\"},\"name\":\"append_to_note\",\"args\":\"{\\\"note\\\":\\\"Trip plan\\\",\\\"text\\\":\\\"See [[Lisbon trip]] and [[Lisbon food]].\\\"}\",\"replay\":\"unsafe\"}",
+      "format": 1,
+      "kind": "tool_call_started",
+      "seq": 15
+    },
+    {
+      "at_ms": 222000,
+      "body": "{\"type\":\"run_resumed\",\"owner\":\"0dc0cc0f-9cdc-4e13-8c4f-565462730cba\",\"epoch\":3}",
+      "format": 1,
+      "kind": "run_resumed",
+      "seq": 16
+    },
+    {
+      "at_ms": 232000,
+      "body": "{\"type\":\"tool_call_interrupted\",\"turn\":2,\"index\":0,\"attempt\":1,\"answer\":{\"status\":\"error\",\"value\":{\"kind\":\"other\",\"message\":\"interrupted\",\"model_output\":[{\"type\":\"text\",\"text\":\"The app stopped while `append_to_note` was running. It may or may not have taken effect, and it was not run again. Check before trying again.\"}],\"retryable\":null,\"code\":null,\"http_status\":null,\"refusal\":false}}}",
+      "format": 1,
+      "kind": "tool_call_interrupted",
+      "seq": 17
+    },
+    {
+      "at_ms": 242000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":3,\"attempt\":1,\"model\":\"default\",\"request\":{\"request\":{\"model\":null,\"chat_history\":[{\"role\":\"system\",\"content\":\"You keep the user's notes.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find my notes on Lisbon and add a link to them in Trip plan\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"toolcall\",\"id\":{\"provider\":\"call-1\"},\"function\":{\"name\":\"search_notes\",\"arguments\":{\"query\":\"Lisbon\"}}}],\"origin\":{\"api\":\"mock.script\",\"provider\":\"mock\",\"model\":\"mock-model\"},\"stop\":\"tool_use\"},{\"role\":\"user\",\"content\":[{\"type\":\"toolresult\",\"call\":{\"provider\":\"call-1\"},\"name\":\"search_notes\",\"content\":[{\"type\":\"json\",\"value\":[\"Lisbon trip\",\"Lisbon food\"]}]}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"toolcall\",\"id\":{\"provider\":\"call-2\"},\"function\":{\"name\":\"append_to_note\",\"arguments\":{\"note\":\"Trip plan\",\"text\":\"See [[Lisbon trip]] and [[Lisbon food]].\"}}}],\"origin\":{\"api\":\"mock.script\",\"provider\":\"mock\",\"model\":\"mock-model\"},\"stop\":\"tool_use\"},{\"role\":\"user\",\"content\":[{\"type\":\"toolresult\",\"call\":{\"provider\":\"call-2\"},\"name\":\"append_to_note\",\"content\":[{\"type\":\"text\",\"text\":\"The app stopped while `append_to_note` was running. It may or may not have taken effect, and it was not run again. Check before trying again.\"}],\"is_error\":true}]}],\"documents\":[],\"tools\":[{\"name\":\"search_notes\",\"description\":\"Search the notes\",\"parameters\":{\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"append_to_note\",\"description\":\"Append text to a note\",\"parameters\":{\"properties\":{\"note\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"note\",\"text\"],\"type\":\"object\"}}],\"temperature\":null,\"max_tokens\":null,\"tool_choice\":null,\"additional_params\":null,\"output_schema\":null},\"output_mode\":\"Native\",\"policy\":{\"executable\":[\"append_to_note\",\"search_notes\"],\"tool_choice\":null,\"output_tool\":null}}}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 18
+    },
+    {
+      "at_ms": 282000,
+      "body": "{\"type\":\"run_resumed\",\"owner\":\"eba73aff-4f73-4498-ad45-be48a9c85df2\",\"epoch\":4}",
+      "format": 1,
+      "kind": "run_resumed",
+      "seq": 19
+    },
+    {
+      "at_ms": 292000,
+      "body": "{\"type\":\"model_call_interrupted\",\"turn\":3,\"attempt\":1}",
+      "format": 1,
+      "kind": "model_call_interrupted",
+      "seq": 20
+    },
+    {
+      "at_ms": 292000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":3,\"attempt\":2,\"model\":\"default\",\"request\":null}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 21
+    },
+    {
+      "at_ms": 302000,
+      "body": "{\"type\":\"model_call_interrupted\",\"turn\":3,\"attempt\":2}",
+      "format": 1,
+      "kind": "model_call_interrupted",
+      "seq": 22
+    },
+    {
+      "at_ms": 302000,
+      "body": "{\"type\":\"run_suspended\"}",
+      "format": 1,
+      "kind": "run_suspended",
+      "seq": 23
+    },
+    {
+      "at_ms": 312000,
+      "body": "{\"type\":\"run_resumed\",\"owner\":\"6cd8d0fb-3126-4ea9-8956-a08ed7522a8f\",\"epoch\":5}",
+      "format": 1,
+      "kind": "run_resumed",
+      "seq": 24
+    },
+    {
+      "at_ms": 322000,
+      "body": "{\"type\":\"model_call_started\",\"turn\":3,\"attempt\":3,\"model\":\"default\",\"request\":null}",
+      "format": 1,
+      "kind": "model_call_started",
+      "seq": 25
+    }
+  ],
+  "run": "kill",
+  "shape": "ThreeTurns"
+}

@@ -82,6 +82,15 @@ pub enum RunError {
         /// The agent's model now.
         current: ModelRef,
     },
+    /// [`DurableAgent::fork`](crate::DurableAgent::fork) cannot fork its source before
+    /// this turn: a replay of the source does not reach turn `turn`'s model call with
+    /// every earlier call answered. The source ends before it, has a call open before
+    /// it, or never gets there. Nothing was written.
+    #[error("the run cannot be forked before turn {turn}")]
+    ForkPoint {
+        /// The turn asked for.
+        turn: u32,
+    },
     /// Another worker took the run's lease: a renewal found it taken, or an append was
     /// refused. This take wrote nothing after the takeover, and the run is that
     /// worker's now. The take may have committed the run's `RunFinished` just before

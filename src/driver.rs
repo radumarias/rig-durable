@@ -9,6 +9,7 @@
 //! written. A resumed take fills the same [`Log`] from storage, and the same steps then
 //! find their recorded attempts (design note, section 6).
 
+pub(crate) mod fork;
 mod lease;
 mod log;
 mod model;
@@ -50,6 +51,9 @@ pub(crate) enum Stop {
     Suspend(Option<ModelCallInterrupted>),
     /// An error about the host: nothing more is written and the run stays open.
     Host(RunError),
+    /// A dry replay for a fork reached the model call of its fork point (design note,
+    /// section 30).
+    ForkPoint,
 }
 
 impl Stop {
@@ -238,12 +242,26 @@ pub(crate) struct Take<'a, S> {
     pub(crate) context: ToolContext,
     /// What the take's waits watch.
     pub(crate) watch: Watch,
+    /// `Some(turn)` for the dry replay of a fork: the model step of `turn` stops with
+    /// [`Stop::ForkPoint`], and any step that would act live, or commit, stops with
+    /// [`RunError::ForkPoint`] (design note, section 30).
+    pub(crate) fork_at: Option<u32>,
 }
 
 impl<S: Storage> Take<'_, S> {
-    /// Commits `events`; a failure stops the steps.
+    /// Commits `events`; a failure stops the steps. A dry replay commits nothing.
     async fn commit(&mut self, events: Vec<Event>) -> Result<(), Stop> {
+        self.not_dry()?;
         self.writer.commit(events).await.map_err(CommitError::stop)
+    }
+
+    /// Stops a dry replay where it would act live: the fork point is not reached with
+    /// every earlier call answered.
+    fn not_dry(&self) -> Result<(), Stop> {
+        match self.fork_at {
+            Some(turn) => Err(Stop::Host(RunError::ForkPoint { turn })),
+            None => Ok(()),
+        }
     }
 
     /// Asks the machine for each step and runs it, until the run is done or stops.
@@ -296,6 +314,9 @@ impl<S: Storage> Take<'_, S> {
         let (result, close) = match outcome {
             Ok(response) => (Ok(response), None),
             Err(Stop::Host(error)) => return Err(error),
+            Err(Stop::ForkPoint) => {
+                return Err(RunError::Internal("a dry replay reached `finish`".into()));
+            }
             Err(Stop::Suspend(close)) => {
                 let events = close
                     .map(Event::ModelCallInterrupted)

@@ -170,6 +170,11 @@ impl Log {
         self.next = self.events.len();
     }
 
+    /// The events read so far: every event before the cursor.
+    pub(crate) fn read(&self) -> &[(Seq, Event)] {
+        &self.events[..self.next]
+    }
+
     /// The first recorded event no step has read, other than `RunResumed` and
     /// `RunSuspended`.
     pub(crate) fn unread(&self) -> Option<&(Seq, Event)> {

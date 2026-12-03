@@ -86,7 +86,9 @@
 //! [`DurableAgent::start`] and [`DurableAgent::stream`] start a run, or find the run a
 //! retried call started. [`DurableAgent::resume`] and [`DurableAgent::resume_stream`]
 //! continue a run that a crash, a dropped future or [`DurableAgent::suspend`] stopped, by
-//! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on. A run is
+//! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on.
+//! [`DurableAgent::fork`] makes a new run from the steps of another before a turn, to
+//! answer again without running the earlier tools again. A run is
 //! driven by one worker at a time, which holds its lease and renews it while it drives
 //! the run; another worker takes the run over only once the lease has lapsed, and the
 //! first is then fenced out of the log. The design is in the [design note]; the item
@@ -158,15 +160,16 @@ pub use rig_agent;
 /// The `rig-core` crate this build pins, whose types are in this crate's API.
 pub use rig_core;
 
-pub use agent::{DurableAgent, DurableOptions, Progress, RunInput};
+pub use agent::{DroppedCall, DurableAgent, DurableOptions, Forked, Progress, RunInput};
 pub use clock::{Clock, SystemClock};
 pub use error::{BuildError, RunError};
 
 pub use event::{
-    DecodeError, Event, FailureKind, LOG_FORMAT, ModelCallFinished, ModelCallInterrupted,
-    ModelCallStarted, ModelOutcome, RIG_AGENT_VERSION, RetryPolicy, RunFailure, RunFinished,
-    RunOptions, RunResumed, RunStarted, RunSummary, RunSuspended, StreamedAnswer, ToolCallFinished,
-    ToolCallInterrupted, ToolCallStarted, ToolOutcome, ToolReplay, Versions, kind,
+    DecodeError, Event, FailureKind, ForkOrigin, LOG_FORMAT, ModelCallFinished,
+    ModelCallInterrupted, ModelCallStarted, ModelOutcome, RIG_AGENT_VERSION, RetryPolicy,
+    RunFailure, RunFinished, RunOptions, RunResumed, RunStarted, RunSummary, RunSuspended,
+    StreamedAnswer, ToolCallFinished, ToolCallInterrupted, ToolCallStarted, ToolOutcome,
+    ToolReplay, Versions, kind,
 };
 pub use id::{FencingToken, IdempotencyKey, RunId, RunIdError, Seq};
 pub use memory::{AppendFault, InjectedFault, MemoryStorage};

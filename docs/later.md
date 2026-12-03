@@ -184,6 +184,11 @@ pub struct DroppedCall { pub turn: u32, pub index: u32, pub name: String,
   number (later.md section 7). An older `RunStarted` is read as `fork: None` (section 13's
   upcast). A build that reads only format 1 refuses a fork as `LogTooNew`, as it must.
 
+D-15 settled two points above differently, in [design.md](design.md) section 30: the
+fork ends with a new `RunSuspended`, written and not copied, so that its first resume
+is not a restart (30.4); and "a turn the source never asked for" means one the machine
+does not ask for when the source is replayed (30.3).
+
 ### Cost
 
 One row, Opus xhigh: it writes a log that replay must accept, and a mistake shows only
@@ -198,8 +203,9 @@ two-tool run, resumed and killed at every boundary.
   taken effect" in the fork. That is still true.
 - The first log format change. Section 13 promises that CI resumes logs written by the
   previous release, but `tests/` has no such fixture yet. Whichever of D-15 and D-16
-  merges first commits logs in format 1, one open and one finished, written by a build
-  of the 0.1.0 tag and not by the row's own code, and a test that resumes them.
+  merges first commits logs in format 1, one open and one finished, written by the 0.1.0
+  release commit `993d13c` (tag `v0.1.0` once the owner makes it) and not by the row's
+  own code, and a test that resumes them. D-15 did (design.md section 30.7).
 
 ### Depends on
 
@@ -493,8 +499,13 @@ first. Each takes the next free `LOG_FORMAT` when it merges: 2 for the first, 3 
 second. 0.1.0 is published and robsidian follows the git repo, so a format never
 changes in place once merged, and one release does not tie the two rows together. A
 format whose only change is a new event kind has an upcast that changes nothing. The
-row merged first adds the fixture logs, written by a build of the 0.1.0 tag (later.md
-section 3, "Risks"); both rows' "Done when" requires that they still resume.
+row merged first adds the fixture logs, written by the 0.1.0 release commit `993d13c`
+(later.md section 3, "Risks"); both rows' "Done when" requires that they still resume.
+
+**The 0.1.0 tag.** The fixture logs were written by the 0.1.0 release commit `993d13c`,
+since no `v0.1.0` tag existed (design.md section 30.7). When the owner makes the tag,
+check that `git diff v0.1.0 993d13c -- src` is empty; if it is not, write the fixtures
+again from the tag.
 
 Not proposed, with their triggers in later.md: the Durable Object backend (section 2),
 log compaction (section 4), the MCP Tasks adapter (section 5), a Wasm MCP client

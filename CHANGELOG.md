@@ -20,6 +20,21 @@ break. See "Versions and stability" in the README for what is promised across ve
   (`rig-durable/idempotency-key`) and `mcp::FENCING_TOKEN_META`
   (`rig-durable/fencing-token`). Enabling `mcp` on `wasm32` is a compile error. Design
   note, section 29.
+- `DurableAgent::fork(from, turn, to)`: makes run `to` from the steps of run `from`
+  before turn `turn`, copied as stored, for "answer again" without running the tools of
+  the earlier turns again. `resume(to)` goes on with turn `turn`'s model call, and new
+  tool calls get keys and fencing tokens with the fork's own start id. It returns the
+  tool calls it dropped (`Forked`, `DroppedCall`), whose effects are not undone. It is
+  retry-safe, refuses a fork point the source's replay does not reach
+  (`RunError::ForkPoint`), and never writes to `from`. Design note, section 30.
+- `RunStarted::fork: Option<ForkOrigin>`: where a forked run came from.
+
+### Changed
+
+- The log format is 2 (`LOG_FORMAT`). A format 1 `RunStarted` is read with `fork:
+  None`; every other event is the same in both. Logs written by 0.1.0, open or
+  finished, still resume, and CI resumes fixture logs written by it. 0.1.0 refuses
+  every run this version writes, as `LogTooNew`, and leaves it untouched.
 
 ## [0.1.0] - 2026-12-03
 

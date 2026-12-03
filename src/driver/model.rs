@@ -66,6 +66,9 @@ impl<S: Storage> Take<'_, S> {
         history: Vec<Arc<Message>>,
     ) -> Result<(), Stop> {
         let recorded_turn = small(turn, "turn")?;
+        if self.fork_at == Some(recorded_turn) {
+            return Err(Stop::ForkPoint);
+        }
         if self
             .writer
             .log
@@ -83,6 +86,7 @@ impl<S: Storage> Take<'_, S> {
                     wait_ms,
                     close,
                 } => {
+                    self.not_dry()?;
                     if wait_ms > 0 {
                         let watch = self.watch.clone();
                         let wait = self.writer.clock.sleep(wait_ms);

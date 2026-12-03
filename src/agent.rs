@@ -1,6 +1,7 @@
 //! [`DurableAgent`]: a Rig agent whose runs are recorded in an event log before each step
 //! takes effect, and resumed from it (design note, sections 2.5, 6, 11 and 14).
 
+mod fork;
 mod runs;
 
 use std::fmt;
@@ -19,6 +20,7 @@ use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::ToolContext;
 use rig_core::wasm_compat::WasmCompatSend;
 
+pub use self::fork::{DroppedCall, Forked};
 use self::runs::{Busy, Runs};
 use crate::clock::{Clock, SystemClock};
 use crate::driver::open::{
@@ -691,6 +693,7 @@ impl<S: Storage> DurableAgent<S> {
             model: model.label(),
             versions: Versions::current(),
             start: uuid::Uuid::new_v4().simple().to_string(),
+            fork: None,
         });
         // A run whose first event cannot be recorded is not started: nothing is written.
         writer
@@ -788,6 +791,7 @@ impl<S: Storage> DurableAgent<S> {
             started,
             context,
             watch,
+            fork_at: None,
         };
         let outcome = take.steps(&mut run).await;
         take.finish(&run, outcome).await
