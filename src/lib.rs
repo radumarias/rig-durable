@@ -6,8 +6,10 @@
 //!
 //! The design follows [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
 //! (`@earendil-works/pi-durable`, by the Pi authors): commit the intent, perform the
-//! effect, commit the outcome. Many thanks to them; `docs/design.md` in the repository
-//! says what is taken from it and what differs.
+//! effect, commit the outcome. Many thanks to them; the [design note] says what is taken
+//! from it and what differs.
+//!
+//! [design note]: https://github.com/radumarias/rig-durable/blob/main/docs/design.md
 //!
 //! # Quick start
 //!
@@ -16,11 +18,13 @@
 //! and uses a scripted model, so that it runs offline; use a file-backed storage and a
 //! real model in an application.
 //!
+//! The Rig crates this build pins are re-exported as [`rig_agent`] and [`rig_core`].
+//!
 //! ```
 //! use futures::executor::block_on;
-//! use rig_agent::AgentBuilder;
-//! use rig_agent::test_utils::{MockCompletionModel, MockTurn};
-//! use rig_core::tool::ToolContext;
+//! use rig_durable::rig_agent::AgentBuilder;
+//! use rig_durable::rig_agent::test_utils::{MockCompletionModel, MockTurn};
+//! use rig_durable::rig_core::tool::ToolContext;
 //! use rig_durable::{DurableAgent, DurableOptions, MemoryStorage, RunId, RunInput};
 //!
 //! let model = MockCompletionModel::from_turns([MockTurn::text("Hello from a durable run.")]);
@@ -52,21 +56,29 @@
 //! machine: it appends each prompt, model call and tool call to the run's log as an
 //! [`Event`] before acting on it, and each outcome before using it. A tool finds the
 //! call's [`IdempotencyKey`] in its `ToolContext`, the same on every attempt, to pass to
-//! a service that deduplicates.
+//! a service that deduplicates, and a [`FencingToken`], higher in each later take of the
+//! run, to pass to a service that refuses a late effect of an older take.
 //!
 //! A tool call the run stopped during is answered "interrupted, may or may not have taken
 //! effect" and is not run again, unless the tool is annotated as read-only or
 //! idempotent. A model call the run stopped during is sent again with its recorded
 //! request.
 //!
-//! # Where the log is kept
+//! # Where the log is kept, and the features
 //!
-//! The log is kept by a [`Storage`]. [`MemoryStorage`] keeps it in memory. With the
-//! `sqlite` feature, on native targets, `SqliteStorage` keeps it in a SQLite file. With
-//! the `browser` feature, on `wasm32` in a dedicated Web Worker, `OpfsStorage` keeps it in
-//! a SQLite file in the browser's Origin Private File System. With the `conformance`
-//! feature, the `conformance` module holds the suite that every [`Storage`] backend must
-//! pass.
+//! The log is kept by a [`Storage`]. No feature is on by default.
+//!
+//! | Feature | Targets | Gives |
+//! |---|---|---|
+//! | (none) | all | [`MemoryStorage`]: the log in memory, for tests and runs that need not survive the process |
+//! | `sqlite` | native only | `SqliteStorage`: a SQLite file, with a bundled SQLite |
+//! | `opfs` | `wasm32-unknown-unknown` only | `OpfsStorage`: a SQLite file in the browser's Origin Private File System, in a dedicated Web Worker |
+//! | `conformance` | all | the `conformance` module: the suite that every [`Storage`] backend must pass |
+//!
+//! `sqlite` and `opfs` are a compile error on the other target, so list the features
+//! instead of using `--all-features`. `OpfsStorage`'s docs are not on docs.rs, which
+//! builds for a native target; `cargo doc --target wasm32-unknown-unknown --features
+//! opfs` builds them.
 //!
 //! # Starting, resuming and stopping
 //!
@@ -76,10 +88,25 @@
 //! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on. A run is
 //! driven by one worker at a time, which holds its lease and renews it while it drives
 //! the run; another worker takes the run over only once the lease has lapsed, and the
-//! first is then fenced out of the log. The design is in `docs/design.md` in the
-//! repository.
+//! first is then fenced out of the log. The design is in the [design note]; the item
+//! docs cite its sections.
+//!
+//! # Versions and stability
+//!
+//! - Each release pins one exact Rig version (`rig-core` and `rig-agent` `=0.47.2`),
+//!   whose types are in this crate's API and in its log. A dependent that needs another
+//!   Rig version fails to resolve. Upgrading Rig is a new minor release (`0.1` to
+//!   `0.2`), and its changelog says whether unfinished runs written by the previous one
+//!   carry over (design note, section 13).
+//! - Every event records its log format ([`LOG_FORMAT`]). A build reads the logs of
+//!   older builds; an older build refuses a newer log and leaves it untouched
+//!   ([`RunError::LogTooNew`]).
+//! - The form of an [`IdempotencyKey`] and the context keys tools read are stable.
+//! - A conformance case is added or tightened only in a minor release.
+//! - The minimum supported Rust version, 1.97.1, is raised only in a minor release.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod agent;
 mod clock;
@@ -90,12 +117,12 @@ mod error;
 mod event;
 mod id;
 mod memory;
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "opfs", target_arch = "wasm32", target_os = "unknown"))]
 mod opfs;
 // The browser backend runs the native backend's SQL, so it builds this module too.
 #[cfg(any(
     all(feature = "sqlite", not(target_arch = "wasm32")),
-    all(feature = "browser", target_arch = "wasm32")
+    all(feature = "opfs", target_arch = "wasm32", target_os = "unknown")
 ))]
 mod sqlite;
 mod storage;
@@ -106,11 +133,19 @@ compile_error!(
      do not use `--all-features` there, list the features instead"
 );
 
-#[cfg(all(feature = "browser", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "opfs",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 compile_error!(
-    "the `browser` feature is the OPFS backend and builds for wasm32 only; \
-     do not use `--all-features` on a native target, list the features instead"
+    "the `opfs` feature is the OPFS backend and builds for wasm32-unknown-unknown only; \
+     do not use `--all-features` on another target, list the features instead"
 );
+
+/// The `rig-agent` crate this build pins, whose types are in this crate's API.
+pub use rig_agent;
+/// The `rig-core` crate this build pins, whose types are in this crate's API.
+pub use rig_core;
 
 pub use agent::{DurableAgent, DurableOptions, Progress, RunInput};
 pub use clock::{Clock, SystemClock};
@@ -120,11 +155,11 @@ pub use event::{
     DecodeError, Event, FailureKind, LOG_FORMAT, ModelCallFinished, ModelCallInterrupted,
     ModelCallStarted, ModelOutcome, RIG_AGENT_VERSION, RetryPolicy, RunFailure, RunFinished,
     RunOptions, RunResumed, RunStarted, RunSummary, RunSuspended, StreamedAnswer, ToolCallFinished,
-    ToolCallInterrupted, ToolCallStarted, ToolOutcome, ToolReplay, Versions, check_format, kind,
+    ToolCallInterrupted, ToolCallStarted, ToolOutcome, ToolReplay, Versions, kind,
 };
-pub use id::{IdempotencyKey, RunId, RunIdError, Seq};
+pub use id::{FencingToken, IdempotencyKey, RunId, RunIdError, Seq};
 pub use memory::{AppendFault, InjectedFault, MemoryStorage};
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "opfs", target_arch = "wasm32", target_os = "unknown"))]
 pub use opfs::OpfsStorage;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::SqliteStorage;

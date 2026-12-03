@@ -33,7 +33,20 @@ use crate::id::{RunId, Seq};
 use crate::storage::{Acquired, Lease, Storage, StoredEvent};
 
 /// How a [`DurableAgent`] takes leases and what it records in each new run.
+///
+/// Built from [`Default`] with the `with_*` setters, so that a field added later is not
+/// a breaking change:
+///
+/// ```
+/// use rig_durable::DurableOptions;
+///
+/// let options = DurableOptions::default()
+///     .with_owner("worker-1")
+///     .with_lease_ttl_ms(60_000);
+/// assert_eq!(options.owner.as_deref(), Some("worker-1"));
+/// ```
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct DurableOptions {
     /// The lease owner id. `None`: a fresh random id for each [`DurableAgent`] value,
     /// which then always reclaims its own leases (design note, section 11).
@@ -73,6 +86,50 @@ impl Default for DurableOptions {
     }
 }
 
+impl DurableOptions {
+    /// The same options with `owner` as the lease owner id.
+    #[must_use]
+    pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    /// The same options with [`reclaim_own_leases`](Self::reclaim_own_leases) set.
+    #[must_use]
+    pub fn with_reclaim_own_leases(mut self, reclaim: bool) -> Self {
+        self.reclaim_own_leases = reclaim;
+        self
+    }
+
+    /// The same options with leases of `ms` milliseconds.
+    #[must_use]
+    pub fn with_lease_ttl_ms(mut self, ms: u64) -> Self {
+        self.lease_ttl_ms = ms;
+        self
+    }
+
+    /// The same options with a suspend grace of `ms` milliseconds.
+    #[must_use]
+    pub fn with_suspend_grace_ms(mut self, ms: u64) -> Self {
+        self.suspend_grace_ms = ms;
+        self
+    }
+
+    /// The same options with `clock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The same options with `run` recorded in each new run.
+    #[must_use]
+    pub fn with_run(mut self, run: RunOptions) -> Self {
+        self.run = run;
+        self
+    }
+}
+
 impl fmt::Debug for DurableOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DurableOptions")
@@ -85,8 +142,9 @@ impl fmt::Debug for DurableOptions {
     }
 }
 
-/// What a run starts from.
+/// What a run starts from: [`RunInput::new`], and [`RunInput::with_history`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RunInput {
     /// The prompt.
     pub prompt: Message,
@@ -273,12 +331,14 @@ impl<S: Storage> DurableAgent<S> {
     /// run at that point, as a crash would. The run, and the renewal of its lease, move
     /// only while the stream is polled: a stream left unpolled for more than two thirds
     /// of `lease_ttl_ms` is a frozen worker, and another worker may take the run over.
+    ///
+    /// The stream is `Unpin`, so `StreamExt::next` works on it without pinning.
     pub fn stream(
         &self,
         id: RunId,
         input: RunInput,
         context: ToolContext,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         self.stream_new(id, input, context, self.agent.run_spec())
     }
 
@@ -312,10 +372,10 @@ impl<S: Storage> DurableAgent<S> {
     /// meanwhile, this stops with [`RunError::LeaseLost`] (design note, section 26).
     pub async fn resume(
         &self,
-        id: &RunId,
+        id: RunId,
         context: ToolContext,
     ) -> Result<PromptResponse, RunError> {
-        self.drive(id.clone(), Begin::Resume, context, None).await
+        self.drive(id, Begin::Resume, context, None).await
     }
 
     /// [`resume`](Self::resume) with the live model calls streamed, as
@@ -326,7 +386,7 @@ impl<S: Storage> DurableAgent<S> {
         &self,
         id: RunId,
         context: ToolContext,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         self.stream_drive(id, Begin::Resume, context)
     }
 
@@ -452,7 +512,7 @@ impl<S: Storage> DurableAgent<S> {
         input: RunInput,
         context: ToolContext,
         spec: RunSpec,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         let (input, spec) = (Box::new(input), Box::new(spec));
         self.stream_drive(id, Begin::Start { input, spec }, context)
     }
@@ -463,7 +523,7 @@ impl<S: Storage> DurableAgent<S> {
         id: RunId,
         begin: Begin,
         context: ToolContext,
-    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + Unpin + '_ {
         let (sender, mut receiver) = mpsc::unbounded();
         let mut drive = Some(Box::pin(self.drive(id, begin, context, Some(sender))));
         let mut result = None;
@@ -630,6 +690,7 @@ impl<S: Storage> DurableAgent<S> {
             options: self.options.run.clone(),
             model: model.label(),
             versions: Versions::current(),
+            start: uuid::Uuid::new_v4().simple().to_string(),
         });
         // A run whose first event cannot be recorded is not started: nothing is written.
         writer

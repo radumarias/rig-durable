@@ -3,7 +3,7 @@ name = "rig-durable"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.97.1"
-description = "Durable, crash-and-resume runs for Rig agents, backed by an append-only SQLite event log"
+description = "Durable, crash-and-resume runs for Rig agents, on an append-only event log, with SQLite backends for native targets and the browser"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/radumarias/rig-durable"
 readme = "README.md"
@@ -26,12 +26,13 @@ conformance = []
 # targets only: enabling it on `wasm32` is a compile error.
 sqlite = ["dep:rusqlite"]
 # A browser SQLite `Storage`, `rig_durable::OpfsStorage`, in OPFS through `sqlite-wasm-rs`.
-# `wasm32` only: enabling it on a native target is a compile error.
-browser = ["dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs", "dep:futures-util"]
+# `wasm32-unknown-unknown` only: enabling it on another target is a compile error.
+opfs = ["dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs", "dep:futures-util"]
 
 [package.metadata.docs.rs]
-# Not `all-features`: docs.rs builds for a native target, where `browser` is an error.
+# Not `all-features`: docs.rs builds for a native target, where `opfs` is an error.
 features = ["conformance", "sqlite"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -46,16 +47,12 @@ serde_json = "1.0.154"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
 
-# Owner ids are drawn from the browser's crypto, as rig-core already does.
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-uuid = { version = "1.29.3", features = ["js"] }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `bundled` builds SQLite from source, so that CI and users need no system SQLite. The
-# default `ffi-sqlite-wasm-rs` feature is for the browser backend, not this one.
+# default `ffi-sqlite-wasm-rs` feature is for the OPFS backend, not this one.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # The browser backend: `rusqlite` on SQLite compiled to Wasm by `sqlite-wasm-rs`, with the
 # OPFS sync-access-handle pool VFS from `sqlite-wasm-vfs`. `rusqlite` 0.43 needs
 # `sqlite-wasm-rs` below 0.7. `sqlite-wasm-rs` must be a direct dependency with its
@@ -64,6 +61,8 @@ rusqlite = { version = "0.43.0", default-features = false, features = ["ffi-sqli
 sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = ["wasm-bindgen"], optional = true }
 sqlite-wasm-vfs = { version = "0.3.0", default-features = false, features = ["sahpool"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+# Owner ids are drawn from the browser's crypto, as rig-core already does.
+uuid = { version = "1.29.3", features = ["js"] }
 
 [dev-dependencies]
 futures = { version = "0.3.34", default-features = false, features = ["executor"] }

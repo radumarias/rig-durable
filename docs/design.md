@@ -243,10 +243,11 @@ pub struct RunId(String);
 pub struct Seq(u64);
 
 /// Given to every tool call, and the same for every attempt of that call.
-/// Display form: "{run}/{turn}/{index}".
+/// Display form: "{run}/{start}/{turn}/{index}" (D-11, section 27).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IdempotencyKey {
     pub run: RunId,
+    pub start: String, // the run's random start id, from its RunStarted (D-11)
     pub turn: u32,  // AgentRunStep::CallModel.turn of the reply that made the call
     pub index: u32, // position of the call in the CallTools list of one next_step()
 }
@@ -290,6 +291,7 @@ pub struct RunStarted {
     pub options: RunOptions,
     pub model: rig_core::completion::ModelRef, // every model call of the run goes to it
     pub versions: Versions,
+    pub start: String, // 32 lowercase hex digits, drawn when the run starts (D-11)
 }
 pub struct Versions {
     pub rig_durable: String,   // this crate's version
@@ -1377,7 +1379,7 @@ D-08 adds the native SQLite backend, `rig_durable::SqliteStorage` (sections 11, 
 ## 23. Changes made by D-09
 
 D-09 adds the browser backend, `rig_durable::OpfsStorage` (sections 11, 12 and 14),
-behind the `browser` feature. Its choices:
+behind the `browser` feature (renamed `opfs`, section 27). Its choices:
 
 - **Shared code, not a second backend.** `rusqlite` 0.43 builds for `wasm32` on
   `sqlite-wasm-rs`, so the browser backend is D-08's `SqliteStorage` with another way to
@@ -2186,9 +2188,9 @@ appends and runs nothing. With the in-memory storage setting the expiry half a T
   but "check before trying again" cannot see an original that has not happened yet.
   Only the effect itself can be fenced: the take's run and epoch in the tool context,
   which the outside system checks, as a fencing token. That is
-  [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25), for D-11's
-  review of the public surface; the docs of `IdempotencyKey` and `ToolReplay::Unsafe`
-  state the edge. No test reaches it: the kill tests' model never calls a tool again
+  [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25), decided by
+  D-11: `FencingToken` (section 27); the docs of `IdempotencyKey` and
+  `ToolReplay::Unsafe` state the edge. No test reaches it: the kill tests' model never calls a tool again
   after "interrupted".
 - A takeover counts as a restart, so workers that keep taking a run from each other
   with no outcome between end it at `restart_limit`.
@@ -2230,3 +2232,52 @@ and a storage that sets the expiry half a TTL from `now`. Points 1 and 5 catch t
 | 4 | The oracle was skipped silently when no take returned the run's end | The frozen matrix, T3 and T4 assert that one did; the audit counts `append_to_note` per key, in place of the abandon matrix's own count |
 | 5 | `LeaseLost` from a renewal counted `None` answers, not takes that stopped | After a renewal's `None` or a fenced append, the audit fails on any later append or effect of that take |
 | 6 | Docs: `now` read before the renewal; a `renew` that never returns; issue #25; section 24's "beside each step" | 26.1, the `Storage` docs, 26.6, Q2, and section 24's table; [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25) cited in 26.6 and in the docs of `IdempotencyKey` and `ToolReplay::Unsafe` |
+
+## 27. Changes made by D-11
+
+Row D-11: "API review before the first release: naming, what is public, error types,
+feature flags, semver hazards". The findings, the advisor's review of them and the
+outcome of each are in [api-review-0.1.md](api-review-0.1.md). What changed in the
+design:
+
+- **A crash in the examples is a dropped future.** The backends' fault injection is
+  only behind the `conformance` feature, through `conformance::AppendFaults`; the
+  examples drop the run's future once the tool has done its work (section 14).
+- **`resume` takes the `RunId`**, as `start`, `stream` and `resume_stream` do, and both
+  streams are `Unpin`.
+- **Run ids** refuse control characters too (section 3).
+- **Errors.** A wrapped error is the `source()` and is not repeated in the message.
+  `StorageError::Backend`'s message is "the storage backend failed".
+- **Growth.** The enums users match and the event structs are `#[non_exhaustive]`; the
+  types a backend builds are not (section 12).
+- **Context values** do not refuse unknown fields, so a tool built against an older
+  version reads a value that gained a field.
+- **The browser backend** is gated on `wasm32-unknown-unknown` (`target_os = "unknown"`)
+  in the code and in `Cargo.toml` alike.
+- **The run's start id (owner finding 9, pending).** `RunStarted.start` is 32 lowercase
+  hex digits, a random UUID v4 drawn when `RunStarted` is built, and every
+  `IdempotencyKey` is `{run}/{start}/{turn}/{index}`. Keys are then unique across logs
+  that use the same run id and across a run id started again after `delete` (section
+  12). A take reads `start` from the committed `RunStarted`, so a retried `start` that
+  finds the run keeps its keys. The crate is unreleased, so log format 1 changed in
+  place: `start` is required. `IdempotencyKey` is `#[non_exhaustive]`, with
+  `IdempotencyKey::new` for tests of tools.
+- **The fencing token (issue #25, finding 32).** Every tool call finds a
+  `FencingToken { run, start, epoch }` in its context beside its key, with the epoch of
+  the take that committed its intent; it is never recorded. It closes 26.6's first
+  edge for a tool whose outside system keeps, per `(run, start)`, the highest epoch it
+  has seen and refuses a lower one, atomically with the effect. Epochs increase within
+  one run start (26.2, E1); nothing is promised across `delete`. It needs `start`: keyed
+  by the run id alone, a system that saw a high epoch from one log would refuse every
+  effect of another log's run with the same id. The token's docs state its limits: a
+  storage restored from a backup rolls epochs back, and `abandon` of a run whose worker
+  is frozen sends nothing newer, so a late effect then is not refused. The two-worker
+  audit checks every effect's token: the epoch of its intent's take, and below the
+  holder's for a late effect.
+- **The `browser` feature is `opfs` (owner finding 11, pending).** It names its
+  backend, `OpfsStorage`, as `sqlite` names `SqliteStorage`. The sections above keep the
+  old name where they record what an earlier row did.
+- **The options grow without breaking (owner finding 12, pending).** `DurableOptions`,
+  `RunOptions`, `RetryPolicy` and `RunInput` are `#[non_exhaustive]` and built from
+  `Default` (or `RunInput::new`) with `with_*` setters; `RetryPolicy` is no longer
+  `Copy`.

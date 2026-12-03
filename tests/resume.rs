@@ -32,10 +32,7 @@ fn r1() -> RunId {
 }
 
 fn options(clock: Arc<dyn Clock>) -> DurableOptions {
-    DurableOptions {
-        clock,
-        ..DurableOptions::default()
-    }
+    DurableOptions::default().with_clock(clock)
 }
 
 fn durable(agent: Agent, storage: &MemoryStorage) -> DurableAgent<MemoryStorage> {
@@ -121,7 +118,7 @@ fn a_run_that_is_not_there() {
         section8_agent(section8_model(), &Probe::default()),
         &storage,
     );
-    let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+    let resumed = block_on(agent.resume(r1(), ToolContext::new()));
     assert!(matches!(resumed, Err(RunError::NotFound)), "{resumed:?}");
     let streamed: Vec<_> = block_on(agent.resume_stream(r1(), ToolContext::new()).collect());
     assert!(
@@ -146,7 +143,7 @@ fn a_finished_run_resumes_to_its_outcome() {
         section8_agent(section8_model(), &Probe::default()),
         &storage,
     );
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), ANSWER);
     let progress: Vec<_> = block_on(agent.resume_stream(r1(), ToolContext::new()).collect());
     assert!(
@@ -225,7 +222,7 @@ fn a_log_that_does_not_match_the_run_is_a_divergence() {
         forge(&storage, encoded(&events));
         let probe = Probe::default();
         let agent = durable(last_turn_agent(&probe), &storage);
-        let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+        let resumed = block_on(agent.resume(r1(), ToolContext::new()));
         let Err(RunError::Divergence {
             seq: at,
             expected: what,
@@ -256,7 +253,7 @@ fn arguments_are_compared_as_json() {
     forge(&storage, encoded(&events));
     let probe = Probe::default();
     let agent = durable(last_turn_agent(&probe), &storage);
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), ANSWER);
     let tools: Vec<_> = probe.seen().iter().map(|seen| seen.tool).collect();
     assert_eq!(tools, ["append_to_note"]);
@@ -276,12 +273,12 @@ fn a_run_that_keeps_diverging_ends_at_its_restart_limit() {
     let storage = MemoryStorage::new();
     forge(&storage, encoded(&events));
     let agent = durable(last_turn_agent(&Probe::default()), &storage);
-    let first = block_on(agent.resume(&r1(), ToolContext::new()));
+    let first = block_on(agent.resume(r1(), ToolContext::new()));
     assert!(
         matches!(first, Err(RunError::Divergence { .. })),
         "{first:?}"
     );
-    let second = block_on(agent.resume(&r1(), ToolContext::new()));
+    let second = block_on(agent.resume(r1(), ToolContext::new()));
     let Err(RunError::Failed(failure)) = &second else {
         panic!("{second:?}")
     };
@@ -315,7 +312,7 @@ fn a_log_another_version_wrote() {
     let storage = MemoryStorage::new();
     forge(&storage, encoded(&events));
     let agent = durable(last_turn_agent(&Probe::default()), &storage);
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), ANSWER);
 
     // It does not: the divergence is reported as the other version's.
@@ -326,7 +323,7 @@ fn a_log_another_version_wrote() {
     let storage = MemoryStorage::new();
     forge(&storage, encoded(&events));
     let agent = durable(last_turn_agent(&Probe::default()), &storage);
-    let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+    let resumed = block_on(agent.resume(r1(), ToolContext::new()));
     let Err(RunError::Incompatible { written_by, cause }) = &resumed else {
         panic!("{resumed:?}")
     };
@@ -343,7 +340,7 @@ fn a_log_too_new_or_a_changed_model_is_refused_writing_nothing() {
     forge(&storage, too_new);
     let agent = durable(last_turn_agent(&Probe::default()), &storage);
     for _ in 0..3 {
-        let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+        let resumed = block_on(agent.resume(r1(), ToolContext::new()));
         assert!(
             matches!(resumed, Err(RunError::LogTooNew { seq, format }) if seq.get() == 3 && format == LOG_FORMAT + 1),
             "{resumed:?}"
@@ -369,7 +366,7 @@ fn a_log_too_new_or_a_changed_model_is_refused_writing_nothing() {
         &storage,
     );
     for _ in 0..3 {
-        let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+        let resumed = block_on(agent.resume(r1(), ToolContext::new()));
         let Err(RunError::ModelChanged { recorded, current }) = &resumed else {
             panic!("{resumed:?}")
         };
@@ -378,7 +375,7 @@ fn a_log_too_new_or_a_changed_model_is_refused_writing_nothing() {
     assert_eq!(storage.appends(), 1, "only the forged append");
     // The refusals counted no restart: the run goes on with its own model.
     let agent = durable(last_turn_agent(&Probe::default()), &storage);
-    let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+    let resumed = block_on(agent.resume(r1(), ToolContext::new()));
     assert!(resumed.is_ok(), "{resumed:?}");
 }
 
@@ -522,7 +519,7 @@ fn a_suspend_ends_a_backoff_at_once() {
         ]
     );
     clock.open.store(true, Ordering::SeqCst);
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), "hi");
 }
 
@@ -544,7 +541,7 @@ fn a_suspend_ends_a_wait_for_the_lease() {
     assert!(matches!(held, Acquired::Taken(_)));
     let appends = storage.appends();
     let id = r1();
-    let mut take = Box::pin(agent.resume(&id, ToolContext::new()));
+    let mut take = Box::pin(agent.resume(id.clone(), ToolContext::new()));
     assert!(spin(&mut take, 20).is_pending(), "the take did not wait");
     let mut suspend = Box::pin(agent.suspend(&id));
     assert!(poll(&mut suspend).is_pending());
@@ -585,7 +582,7 @@ fn a_suspend_interrupts_a_model_call() {
     // Sent again on resume, and not counted as a restart.
     let model = MockCompletionModel::from_turns([MockTurn::text("hi")]);
     let agent = durable(AgentBuilder::new(model.clone()).build(), &storage);
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), "hi");
     assert_eq!(model.request_count(), 1);
     let stored = block_on(events(&storage, &r1()));
@@ -637,7 +634,7 @@ fn a_tool_that_finishes_within_the_grace_is_recorded() {
         ),
         &storage,
     );
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), "Sent.");
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
 }
@@ -668,7 +665,7 @@ fn a_tool_past_the_grace_is_cut_off_as_by_a_crash() {
     // The model is told; the call is not run again, and the resume counts as a restart.
     let model = MockCompletionModel::from_turns([MockTurn::text("I could not confirm it.")]);
     let agent = durable(email_agent(model.clone(), &tool), &storage);
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), "I could not confirm it.");
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     let stored = block_on(events(&storage, &r1()));
@@ -708,7 +705,7 @@ fn abandon_ends_a_run_that_cannot_go_on() {
         let appends = storage.appends();
         block_on(agent.abandon(&r1(), "again")).unwrap();
         assert_eq!(storage.appends(), appends);
-        let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+        let resumed = block_on(agent.resume(r1(), ToolContext::new()));
         assert!(
             matches!(&resumed, Err(RunError::Failed(failure)) if failure.kind == FailureKind::Abandoned),
             "{resumed:?}"
@@ -726,7 +723,7 @@ fn abandon_ends_a_log_that_does_not_replay() {
     let storage = MemoryStorage::new();
     forge(&storage, encoded(&events));
     let agent = durable(last_turn_agent(&Probe::default()), &storage);
-    let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+    let resumed = block_on(agent.resume(r1(), ToolContext::new()));
     assert!(
         matches!(resumed, Err(RunError::Divergence { .. })),
         "{resumed:?}"
@@ -836,7 +833,7 @@ fn a_suspend_while_a_tool_runs_stops_before_the_next_call() {
     );
     // The resume starts the second call.
     let agent = durable(last_turn_agent(&probe), &storage);
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), ANSWER);
     assert_eq!(tools(), ["search_notes", "append_to_note"]);
 }
@@ -858,7 +855,7 @@ fn an_open_safe_call_whose_tool_is_gone_is_answered_unavailable() {
             .build(),
         &storage,
     );
-    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    let response = block_on(agent.resume(r1(), ToolContext::new())).unwrap();
     assert_eq!(response.output(), ANSWER);
     let tools: Vec<_> = probe.seen().iter().map(|seen| seen.tool).collect();
     assert_eq!(tools, ["append_to_note"]);
@@ -965,7 +962,7 @@ fn an_open_intent_that_does_not_parse_still_lets_the_run_end() {
         if abandon {
             block_on(agent.abandon(&r1(), "damaged")).unwrap();
         } else {
-            let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+            let resumed = block_on(agent.resume(r1(), ToolContext::new()));
             assert!(
                 matches!(&resumed, Err(RunError::Failed(failure)) if failure.kind == kind),
                 "{resumed:?}"

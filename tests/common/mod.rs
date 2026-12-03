@@ -18,7 +18,7 @@ use rig_core::completion::{AssistantContent, ToolAnnotations};
 use rig_core::message::{ToolCall, ToolFunction, ToolName};
 use rig_core::tool::{ContextValue, Tool, ToolContext, ToolExecutionError};
 use rig_core::wasm_compat::WasmBoxedFuture;
-use rig_durable::{Clock, Event, IdempotencyKey, MemoryStorage, Seq, Storage};
+use rig_durable::{Clock, Event, FencingToken, IdempotencyKey, MemoryStorage, Seq, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -89,8 +89,14 @@ impl ContextValue for Worker {
 
 /// Told of each tool's effect, with its process and key: the kill world's journal.
 pub trait Witness: Send + Sync {
-    /// `tool` took effect in `process` under `key`.
-    fn ran(&self, process: Option<usize>, tool: &'static str, key: Option<IdempotencyKey>);
+    /// `tool` took effect in `process` under `key` and `token`.
+    fn ran(
+        &self,
+        process: Option<usize>,
+        tool: &'static str,
+        key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
+    );
 }
 
 /// One tool call, as the tool saw it.
@@ -104,6 +110,8 @@ pub struct Seen {
     pub args: Value,
     /// The idempotency key in its context.
     pub key: Option<IdempotencyKey>,
+    /// The fencing token in its context.
+    pub token: Option<FencingToken>,
     /// With a storage to look in: the run's last stored event when the tool ran.
     pub last_event: Option<(Seq, Event)>,
 }
@@ -189,9 +197,10 @@ impl Probe {
 
     async fn record(&self, tool: &'static str, args: Value, context: &ToolContext) {
         let key = context.get::<IdempotencyKey>().unwrap();
+        let token = context.get::<FencingToken>().unwrap();
         let process = context.get::<Worker>().unwrap().map(|worker| worker.0);
         if let Some(witness) = &self.witness {
-            witness.ran(process, tool, key.clone());
+            witness.ran(process, tool, key.clone(), token.clone());
         }
         let mut last_event = None;
         if let (Some(storage), Some(key)) = (&self.storage, &key) {
@@ -205,6 +214,7 @@ impl Probe {
             tool,
             args,
             key,
+            token,
             last_event,
         });
         if self.yields {

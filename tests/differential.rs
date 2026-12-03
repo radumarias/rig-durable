@@ -285,7 +285,7 @@ async fn replayed(script: &Script, streamed: bool, unbroken: &Drive, storage: &M
         }
         outcome.unwrap()
     } else {
-        match agent.resume(&run_id(), ToolContext::new()).await {
+        match agent.resume(run_id(), ToolContext::new()).await {
             Ok(response) => Ok(answer(&response)),
             Err(error) => Err(Failure::of_durable(error)),
         }

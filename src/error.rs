@@ -14,6 +14,9 @@ use crate::storage::StorageError;
 ///
 /// [`Failed`](Self::Failed) means the run ended: its `RunFinished` is in the log. Every
 /// other variant is an error about the host, and the run stays open.
+///
+/// A wrapped error, such as a storage backend's, is the `source()` and is not repeated
+/// in the message: print the chain (`anyhow`'s `{:#}`, or walk `source()`) to see it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RunError {
@@ -51,16 +54,18 @@ pub enum RunError {
     },
     /// The run was written by other versions, and its log does not decode or replay
     /// in this build. The host may abandon it.
-    #[error("the run was written by rig-durable {} with rig-agent {} and cannot go on in this build: {cause}", .written_by.rig_durable, .written_by.rig_agent)]
+    #[error("the run was written by rig-durable {} with rig-agent {} and cannot go on in this build", .written_by.rig_durable, .written_by.rig_agent)]
     Incompatible {
         /// The versions recorded in the run's `RunStarted`.
         written_by: Versions,
-        /// The divergence or decode error.
+        /// The divergence or decode error; also the `source()`.
         #[source]
         cause: Box<RunError>,
     },
     /// An event was written by a newer build. Nothing was written, and the run is
-    /// left as it is for that build to read.
+    /// left as it is for that build to read. The formats are checked before anything is
+    /// decoded, so a too-new event is this, never [`DecodeError::TooNew`] inside
+    /// [`RunError::Decode`].
     #[error("event {seq} has log format {format}, newer than this build reads")]
     LogTooNew {
         /// The event's seq.
@@ -84,18 +89,19 @@ pub enum RunError {
     /// outcome.
     #[error("the run's lease was taken by another worker")]
     LeaseLost,
-    /// The storage failed.
+    /// The storage failed. Never [`StorageError::Fenced`], which is
+    /// [`RunError::LeaseLost`].
     #[error(transparent)]
     Storage(StorageError),
     /// An event does not encode. Nothing was written.
-    #[error("an event does not encode: {0}")]
+    #[error("an event does not encode")]
     Encode(#[source] serde_json::Error),
     /// An event does not decode. When the event was about to be written, nothing was.
     #[error(transparent)]
     Decode(DecodeError),
     /// The agent's model is not served by its handler table. Nothing was written.
-    #[error("the agent's model is not served: {0}")]
-    ModelUnavailable(Box<ErrorReport>),
+    #[error("the agent's model is not served")]
+    ModelUnavailable(#[source] Box<ErrorReport>),
     /// Rig gave a step or a stream event that this build does not know (Rig's enum is
     /// `#[non_exhaustive]`).
     #[error("Rig gave a step this build of rig-durable does not know")]
@@ -146,6 +152,19 @@ pub enum BuildError {
     /// The agent has dynamic context, which only Rig's own driver can retrieve.
     #[error("the agent has dynamic context, which rig-durable cannot record: {0:?}")]
     DynamicContext(Vec<HandlerKey>),
+}
+
+/// `error`'s message, then the message of each of its sources, joined by ": ": the whole
+/// cause as one line, for a message recorded in the log.
+pub(crate) fn chain(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
 }
 
 /// The run's failure for an error of Rig's machine. `MaxTurns` and `Cancelled` keep the

@@ -17,7 +17,7 @@ use crate::event::{
     Event, FailureKind, RunOptions, ToolCallFinished, ToolCallInterrupted, ToolCallStarted,
     ToolOutcome, ToolReplay,
 };
-use crate::id::IdempotencyKey;
+use crate::id::{FencingToken, IdempotencyKey};
 use crate::storage::Storage;
 
 /// The replay class of a call to `name`, fixed at attempt 1: the run's
@@ -204,15 +204,26 @@ impl<S: Storage> Take<'_, S> {
         // Before the intent: a failure here is not the effect's.
         let mut context = self.context.clone();
         context
-            .insert(IdempotencyKey {
-                run: self.writer.run.clone(),
+            .insert(IdempotencyKey::new(
+                self.writer.run.clone(),
+                self.started.start.clone(),
                 turn,
                 index,
+            ))
+            .and_then(|_| {
+                context.insert(FencingToken::new(
+                    self.writer.run.clone(),
+                    self.started.start.clone(),
+                    self.writer.fence.epoch,
+                ))
             })
             .map_err(|error| {
                 Stop::run(
                     FailureKind::Other,
-                    format!("the idempotency key cannot be put in the tool context: {error}"),
+                    format!(
+                        "the idempotency key or the fencing token cannot be put in the tool \
+                         context: {error}"
+                    ),
                 )
             })?;
 

@@ -48,7 +48,7 @@ use rig_durable::{
     InjectedFault, Lease, MemoryStorage, NewEvent, Progress, RunError, RunId, RunInput, RunOptions,
     Seq, Storage, StorageError, StoredEvent,
 };
-use rig_durable::{IdempotencyKey, RetryPolicy};
+use rig_durable::{FencingToken, IdempotencyKey, RetryPolicy};
 use serde_json::{Value, json};
 
 use super::{
@@ -309,10 +309,11 @@ pub enum Did {
         events: Vec<Event>,
         answer: Answered,
     },
-    /// A tool's effect, with its key.
+    /// A tool's effect, with its key and its fencing token.
     Ran {
         tool: &'static str,
         key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
     },
 }
 
@@ -344,8 +345,14 @@ impl Journal {
 }
 
 impl Witness for Journal {
-    fn ran(&self, process: Option<usize>, tool: &'static str, key: Option<IdempotencyKey>) {
-        self.push(process, Did::Ran { tool, key });
+    fn ran(
+        &self,
+        process: Option<usize>,
+        tool: &'static str,
+        key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
+    ) {
+        self.push(process, Did::Ran { tool, key, token });
     }
 }
 
@@ -659,7 +666,7 @@ impl Process<'_> {
             context.insert(Worker(index)).unwrap();
             if mode == Mode::Unary {
                 return if open {
-                    agent.resume(&world.id, context).await
+                    agent.resume(world.id.clone(), context).await
                 } else {
                     agent.start(world.id.clone(), world.input(), context).await
                 };
@@ -862,18 +869,17 @@ pub struct World {
 /// The run options of a world: a ticking world's backoff, 40 ticks, is longer than its
 /// lease, 30 ticks.
 pub fn run_options(restart_limit: u32, ticking: bool) -> RunOptions {
-    let mut options = RunOptions {
-        restart_limit,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::default().with_restart_limit(restart_limit);
     if ticking {
-        options.model_retry = RetryPolicy {
-            max_attempts: 3,
-            base_delay_ms: 40,
-            max_delay_ms: 40,
-        };
+        options.with_model_retry(
+            RetryPolicy::default()
+                .with_max_attempts(3)
+                .with_base_delay_ms(40)
+                .with_max_delay_ms(40),
+        )
+    } else {
+        options
     }
-    options
 }
 
 /// The lease of a ticking world, in ticks: renewed every 10.
@@ -892,11 +898,9 @@ impl World {
 
     /// A world on [`KillClock`] whose runs record `run`.
     pub fn with_run(shape: Shape, flaky: bool, run: RunOptions) -> Self {
-        let options = DurableOptions {
-            clock: Arc::new(KillClock::default()),
-            run,
-            ..DurableOptions::default()
-        };
+        let options = DurableOptions::default()
+            .with_clock(Arc::new(KillClock::default()))
+            .with_run(run);
         let journal = Journal::default();
         Self {
             shape,
@@ -1101,8 +1105,16 @@ impl World {
         if !told && !restart_limit {
             ensure(appends == 1, "`append_to_note` did not run".into())?;
         }
+        let start = match events.first() {
+            Some(Event::RunStarted(started)) => started.start.clone(),
+            _ => return Err("the log does not begin with RunStarted".into()),
+        };
         for seen in &seen {
             let key = seen.key.as_ref().ok_or("a call without a key")?;
+            ensure(
+                key.start == start && key.run == self.id,
+                format!("{} ran under the key {key} of another run", seen.tool),
+            )?;
             let intents = events
                 .iter()
                 .filter(|event| {
@@ -1489,8 +1501,13 @@ pub fn normalize(events: &[Event], strip_failed: bool, outcomes: bool) -> Vec<Va
                 interrupted.attempt = tool_numbers[&key];
             }
             Event::RunStarted(_) | Event::RunFinished(_) => {}
+            other => panic!("an event kind the oracle does not know: {}", other.kind()),
         }
         let mut value = json(&event);
+        // Each run draws its own start id; the oracle checks the keys against it.
+        if let Event::RunStarted(_) = &event {
+            value["start"] = Value::Null;
+        }
         if !outcomes {
             match &event {
                 Event::ModelCallStarted(_) => value["request"] = Value::Null,
@@ -1592,6 +1609,7 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
                 ensure(i == last, at("`RunFinished` not last"))?;
                 ensure(open.is_none(), at("finished with a call open"))?;
             }
+            _ => return Err(at("an event kind the grammar does not know")),
         }
     }
     ensure(rerun.is_none(), "a call to run again was not".into())

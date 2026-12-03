@@ -25,10 +25,7 @@ fn r1() -> RunId {
 }
 
 fn with_clock(clock: &Arc<TestClock>) -> DurableOptions {
-    DurableOptions {
-        clock: clock.clone(),
-        ..DurableOptions::default()
-    }
+    DurableOptions::default().with_clock(clock.clone())
 }
 
 struct Named;
@@ -292,11 +289,7 @@ fn a_frozen_worker_is_taken_over_and_stops_without_finishing() {
     let agent = DurableAgent::new(
         waiting_agent(&wait),
         storage.clone(),
-        DurableOptions {
-            owner: Some("A".into()),
-            lease_ttl_ms: 5_000,
-            ..with_clock(&clock)
-        },
+        with_clock(&clock).with_owner("A").with_lease_ttl_ms(5_000),
     )
     .unwrap();
 
@@ -524,17 +517,14 @@ fn model_retries_follow_the_runs_recorded_policy() {
             unavailable_turn(),
             MockTurn::text("hi"),
         ]);
-        let options = DurableOptions {
-            run: RunOptions {
-                model_retry: RetryPolicy {
-                    max_attempts: 2,
-                    base_delay_ms: 10,
-                    max_delay_ms: 10,
-                },
-                ..RunOptions::default()
-            },
-            ..with_clock(&clock)
-        };
+        let options = with_clock(&clock).with_run(
+            RunOptions::default().with_model_retry(
+                RetryPolicy::default()
+                    .with_max_attempts(2)
+                    .with_base_delay_ms(10)
+                    .with_max_delay_ms(10),
+            ),
+        );
         let agent = DurableAgent::new(
             AgentBuilder::new(model.clone()).build(),
             storage.clone(),
@@ -781,7 +771,7 @@ fn runs_are_send() {
     .unwrap();
     send(&agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
     send(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
-    send(&agent.resume(&r1(), ToolContext::new()));
+    send(&agent.resume(r1(), ToolContext::new()));
     send(&agent.resume_stream(r1(), ToolContext::new()));
     send(&agent.suspend(&r1()));
     send(&agent.abandon(&r1(), "gone"));
@@ -791,4 +781,129 @@ fn runs_are_send() {
         .stream(r1(), RunInput::new(PROMPT), ToolContext::new())
         .boxed();
     let _ = agent.resume_stream(r1(), ToolContext::new()).boxed();
+
+    // The streams are `Unpin`: `next()` needs no pinning.
+    fn unpin<T: Unpin>(_: &T) {}
+    unpin(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    unpin(&agent.resume_stream(r1(), ToolContext::new()));
+
+    // A host shares one value across tasks.
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<DurableAgent<MemoryStorage>>();
+    send_sync::<DurableAgent<Arc<dyn Storage>>>();
+
+    // The futures stay `Send` over a shared, type-erased storage.
+    let shared: DurableAgent<Arc<dyn Storage>> = DurableAgent::new(
+        section8_agent(section8_model(), &Probe::default()),
+        Arc::new(MemoryStorage::new()) as Arc<dyn Storage>,
+        DurableOptions::default(),
+    )
+    .unwrap();
+    send(&shared.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&shared.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&shared.resume(r1(), ToolContext::new()));
+    send(&shared.resume_stream(r1(), ToolContext::new()));
+    send(&shared.abandon(&r1(), "gone"));
+
+    // The errors go into `anyhow` and `Box<dyn Error + Send + Sync>`.
+    fn error<T: std::error::Error + Send + Sync + 'static>() {}
+    error::<RunError>();
+    error::<BuildError>();
+    error::<rig_durable::StorageError>();
+    error::<rig_durable::DecodeError>();
+    error::<rig_durable::RunIdError>();
+}
+
+#[cfg(all(feature = "sqlite", not(target_family = "wasm")))]
+#[test]
+fn sqlite_runs_are_send() {
+    fn send<T: Send>(_: &T) {}
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<DurableAgent<rig_durable::SqliteStorage>>();
+    let agent = DurableAgent::new(
+        section8_agent(section8_model(), &Probe::default()),
+        rig_durable::SqliteStorage::open_in_memory().unwrap(),
+        DurableOptions::default(),
+    )
+    .unwrap();
+    send(&agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    send(&agent.resume(r1(), ToolContext::new()));
+    send(&agent.stream(r1(), RunInput::new(PROMPT), ToolContext::new()));
+}
+
+/// A retried `start` by another worker resumes the run with the start id committed in its
+/// `RunStarted`, not one of its own, so a call run again keeps its key, under the next
+/// take's fencing token; another input is still refused.
+#[test]
+fn a_retried_start_keeps_the_committed_start_id() {
+    block_on(async {
+        let storage = MemoryStorage::new();
+        let probe = Probe::default();
+        // Append 5 is the outcome of `search_notes`: it ran, and its outcome is lost.
+        storage.fail_append(5, rig_durable::AppendFault::BeforeCommit);
+        let first = DurableAgent::new(
+            section8_agent(section8_model(), &probe),
+            storage.clone(),
+            DurableOptions::default(),
+        )
+        .unwrap();
+        let stopped = first
+            .start(r1(), RunInput::new(PROMPT), ToolContext::new())
+            .await;
+        assert!(matches!(stopped, Err(RunError::Storage(_))), "{stopped:?}");
+
+        let second = DurableAgent::new(
+            section8_agent(
+                MockCompletionModel::from_turns([MockTurn::text(ANSWER)]),
+                &probe,
+            ),
+            storage.clone(),
+            DurableOptions::default(),
+        )
+        .unwrap();
+        let refused = second
+            .start(r1(), RunInput::new("another prompt"), ToolContext::new())
+            .await;
+        assert!(matches!(refused, Err(RunError::RunIdReused)), "{refused:?}");
+        let response = second
+            .start(r1(), RunInput::new(PROMPT), ToolContext::new())
+            .await
+            .unwrap();
+        assert_eq!(response.output(), ANSWER);
+
+        let events = events(&storage, &r1()).await;
+        let starts: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::RunStarted(started) => Some(&started.start),
+                _ => None,
+            })
+            .collect();
+        let [start] = starts[..] else {
+            panic!("not one RunStarted: {starts:?}")
+        };
+        assert_eq!(
+            probe.keys(),
+            [
+                format!("r1/{start}/1/0"),
+                format!("r1/{start}/1/0"),
+                format!("r1/{start}/1/1"),
+            ]
+        );
+        // The token: the run, its start, and the epoch of the take that ran the call.
+        // The call run again keeps its key under a higher epoch.
+        let tokens: Vec<(String, u64)> = probe
+            .seen()
+            .iter()
+            .map(|seen| {
+                let token = seen.token.as_ref().expect("a call without a token");
+                assert_eq!(token.run, r1());
+                (token.start.clone(), token.epoch)
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            [(start.clone(), 1), (start.clone(), 2), (start.clone(), 2)]
+        );
+    });
 }

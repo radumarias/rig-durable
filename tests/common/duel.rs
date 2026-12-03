@@ -501,10 +501,17 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     Answered::Failed(_) => {}
                 }
             }
-            Did::Ran { tool, key } => {
+            Did::Ran { tool, key, token } => {
                 let process = process.ok_or_else(|| at("a tool ran with no process"))?;
                 let key = key.as_ref().ok_or_else(|| at("a tool ran with no key"))?;
                 ensure(key.run == world.id, at("a key of another run"))?;
+                let token = token
+                    .as_ref()
+                    .ok_or_else(|| at("a tool ran with no token"))?;
+                ensure(
+                    (&token.run, &token.start) == (&key.run, &key.start),
+                    at("a token of another run than its key"),
+                )?;
                 let intent = intents
                     .iter_mut()
                     .find(|intent| {
@@ -519,6 +526,11 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     !stopped.contains(&intent.fence),
                     at("an effect of a take that learned it lost the lease"),
                 )?;
+                // The token is the epoch of the take that committed the intent.
+                ensure(
+                    token.epoch == intent.fence.epoch,
+                    at("a token whose epoch is not its intent's take"),
+                )?;
                 if *tool == "append_to_note" {
                     ensure(
                         unsafe_keys.insert(key.to_string()),
@@ -529,6 +541,14 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     .as_ref()
                     .is_none_or(|held| held.fence != intent.fence);
                 if late {
+                    // A later take holds or held the run: the late effect's token is
+                    // lower, so a system that saw the later take refuses it.
+                    ensure(
+                        holder
+                            .as_ref()
+                            .is_none_or(|held| token.epoch < held.fence.epoch),
+                        at("a late effect whose token is not below the holder's"),
+                    )?;
                     match *tool {
                         "append_to_note" => audit.late_unsafe += 1,
                         _ => audit.late_safe += 1,

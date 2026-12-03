@@ -4,7 +4,7 @@ use std::process::Command;
 use futures::executor::block_on;
 
 use super::*;
-use crate::conformance;
+use crate::conformance::{self, AppendFaults};
 use crate::event::LOG_FORMAT;
 
 fn run_id(id: &str) -> RunId {
@@ -92,7 +92,8 @@ fn a_database_of_a_newer_version_is_refused_and_left_alone() {
         .unwrap()
         .pragma_update(None, "user_version", newer)
         .unwrap();
-    let error = SqliteStorage::open(&path).unwrap_err().to_string();
+    let error = SqliteStorage::open(&path).unwrap_err();
+    let error = std::error::Error::source(&error).unwrap().to_string();
     assert!(error.contains("schema version"), "{error}");
     let conn = Connection::open(&path).unwrap();
     let version: i64 = conn

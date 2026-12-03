@@ -25,7 +25,7 @@ use rig_core::tool::ToolContext;
 
 use crate::agent::Progress;
 use crate::clock::Clock;
-use crate::error::{RunError, failure, failure_of};
+use crate::error::{RunError, chain, failure, failure_of};
 use crate::event::{
     Event, FailureKind, ModelCallInterrupted, RunFailure, RunFinished, RunStarted, RunSummary,
     RunSuspended,
@@ -109,8 +109,10 @@ impl CommitError {
     }
 }
 
+/// The recorded message of an event that cannot be recorded, with the whole cause: a
+/// `RunError` keeps it in its `source()`.
 fn unrecordable(kind: &str, error: &RunError) -> String {
-    format!("the `{kind}` event cannot be recorded: {error}")
+    format!("the `{kind}` event cannot be recorded: {}", chain(error))
 }
 
 /// Appends a take's events under its fence and keeps them, decoded, in its [`Log`].
