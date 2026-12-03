@@ -9,6 +9,7 @@
 //! written. A resumed take fills the same [`Log`] from storage, and the same steps then
 //! find their recorded attempts (design note, section 6).
 
+mod lease;
 mod log;
 mod model;
 pub(crate) mod open;
@@ -32,6 +33,7 @@ use crate::event::{
 use crate::id::{RunId, Seq};
 use crate::storage::{Fence, Storage, StoredEvent};
 
+pub(crate) use lease::{renewal_interval, renewed};
 pub(crate) use log::Log;
 pub(crate) use watch::{Signal, Waited, Watch};
 
@@ -116,8 +118,8 @@ pub(crate) struct Writer<'a, S> {
     pub(crate) storage: &'a S,
     pub(crate) clock: &'a dyn Clock,
     pub(crate) run: RunId,
-    /// Fixed for the take. The lease, whose expiry D-07's renewal changes, stays with
-    /// the caller, so that renewal can run beside a step.
+    /// Fixed for the take. The lease, whose expiry renewal changes, stays with the
+    /// caller, which renews it beside the whole take (design note, section 26).
     pub(crate) fence: Fence,
     pub(crate) log: Log,
     /// `Some` for a streamed run.

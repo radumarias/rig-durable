@@ -108,6 +108,11 @@ pub enum StorageError {
 /// Storage stores encoded events and does not decode them. Every implementation must
 /// pass the conformance suite, `rig_durable::conformance` with the `conformance`
 /// feature. `append` returns `Ok` only once its events are durable.
+///
+/// A worker renews its lease beside the run it drives, so a `renew` future may be
+/// polled while an `append` or `load` future of the same worker is pending: the calls
+/// must not wait on each other, for example by holding a lock across an `.await`.
+///
 /// The futures are `Send` on native targets and not on Wasm, as
 /// [`WasmBoxedFuture`](rig_core::wasm_compat::WasmBoxedFuture) is.
 pub trait Storage: WasmCompatSend + WasmCompatSync {

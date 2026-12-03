@@ -127,6 +127,12 @@ impl fmt::Display for Seq {
 /// Display form: `{run}/{turn}/{index}`. A tool finds it in its
 /// [`ToolContext`](rig_core::tool::ToolContext) under
 /// [`KEY`](rig_core::tool::ContextValue::KEY).
+///
+/// The key names one call, and two attempts of a call that is safe to repeat may run
+/// at the same time: a worker frozen while it ran one can wake after another worker ran
+/// the next. A call the model makes again after it was told that the first "may or may
+/// not have taken effect" is a new call, with a new key, and may also meet a late first
+/// call from a frozen worker (design note, section 26).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdempotencyKey {
