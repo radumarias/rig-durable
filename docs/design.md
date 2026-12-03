@@ -1526,6 +1526,17 @@ step it records. Resuming is D-06's and D-07's.
   D-07 renews leases, a step longer than `lease_ttl_ms` leaves the run open to a waiting
   worker, which takes it over; the first worker's next append is `Fenced`, so it returns
   `LeaseLost` and writes no `RunFinished`.
+- **Known edges.**
+  - For retrieved tools, attempt 1 runs `agent.tool_definitions(query)` before
+    `ModelCallStarted`. It is a read and its result is recorded in the request, but a
+    transient failure of the index ends the run as `Other`, with no retry.
+  - Streamed under `Fail`, an invalid call is put to the machine mid-reply, before the
+    reply is committed. That is safe because only `ModelCallInterrupted` and
+    `RunFinished` follow, in one transaction, but the partial reply's usage is not in
+    the run's summary.
+  - If the append of `RunFinished` fails after it committed (`AfterCommit`), the run is
+    finished in the log while the caller gets the storage error, and the answer cannot
+    be fetched until D-06 returns a finished run's recorded outcome.
 - **Where Rig 0.47.2 does not fit the note.**
   1. Rig's driver runs a call on the handler its catalog pinned (`Beside.handler`,
      crate-private). rig-durable binds the handler-table entry under that registration's
@@ -1565,9 +1576,10 @@ step it records. Resuming is D-06's and D-07's.
     A tool and the model each find their own intent last in storage, the model with the
     request it received. A tool output and a history that cannot be read back.
   - `tests/agent.rs`: what `new` refuses, a used id, the busy set, a held lease waited
-    out, a worker whose lease was taken over, model retries and the run's recorded
-    policy, a tool removed from the registry, a handler deregistered, the host's tool
-    context, and `Send` futures.
+    out, a worker whose lease was taken over, model retries (also a streamed attempt
+    that fails mid-reply: its `Provisional` text is followed by `Failed`, and attempt 2
+    has `request: None`) and the run's recorded policy, a tool removed from the
+    registry, a handler deregistered, the host's tool context, and `Send` futures.
   - Unit tests: `Ignore` and the malformed-call limit against Rig's runner settings,
     unary and streamed; the output tool unforced for native output, kept at `auto`, and
     still forced, against Rig's extractor; the replay class; the backoff; the
@@ -1600,6 +1612,18 @@ step it records. Resuming is D-06's and D-07's.
 | Q2 | Keep the read-back | Kept, before the append; `Committed` carries the decoded event |
 | Q3 | Does an `Unsafe` override demote? | Yes, the override wins both ways; section 7 amended |
 | Q4 | `drive_new` stays crate-private | Kept; the unit tests are differentials against Rig's runner |
+
+The advisor then reviewed the diff and found nothing blocking. Its further points:
+
+| # | Point | Done |
+|---|---|---|
+| R1 | The retrieved-tools read before `ModelCallStarted`, the streamed `Fail` path's partial reply, and `AfterCommit` on `RunFinished` | Stated under "Known edges" |
+| R2 | No test of a streamed attempt that fails and is retried | Added |
+| R3 | For D-06: `apply` must check the recorded request's history against the machine's | Left to D-06 |
+| R4 | For D-07: pass the attempt into `live_tool_call` and the fatal outcome, which assume attempt 1 | Left to D-07 |
+| R5 | For D-06 and D-07: one lease helper shared by `start`, `resume` and renewal | Left to D-06 and D-07 |
+| R6 | `Log` queries rescan the whole take, quadratic in its length | Left to D-06, which loads long logs |
+| R7 | The backoff sleep counts against the lease's TTL | Left to D-07's renewal |
 
 Left for D-11: the `'_` borrow of `stream`, which keeps a host from moving it to another
 task, and the public fields of `DurableOptions` and `RunInput`, which have no

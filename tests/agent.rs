@@ -366,6 +366,110 @@ fn a_retryable_model_error_is_tried_again_after_a_backoff() {
 }
 
 #[test]
+fn a_streamed_attempt_that_fails_mid_reply_is_tried_again() {
+    use futures::StreamExt;
+    use rig_agent::test_utils::{MockError, MockStreamEvent};
+    use rig_core::ProviderResponseError;
+    use rig_durable::Progress;
+
+    block_on(async {
+        let clock = TestClock::at(0);
+        let storage = MemoryStorage::new();
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::text("Half an ans"),
+                MockStreamEvent::Error(MockError::ProviderResponse(ProviderResponseError::new(
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded",
+                ))),
+            ],
+            vec![
+                MockStreamEvent::text("hi"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ]);
+        let agent = DurableAgent::new(
+            AgentBuilder::new(model.clone()).build(),
+            storage.clone(),
+            with_clock(&clock),
+        )
+        .unwrap();
+
+        let progress: Vec<Progress> = agent
+            .stream(r1(), RunInput::new(PROMPT), ToolContext::new())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+
+        // Each attempt's provisional text, between its intent and its outcome. Attempt
+        // 1's is void: its outcome is `Failed`, and the answer does not hold it.
+        let mut attempts: Vec<(u32, bool, String, &str)> = Vec::new();
+        for item in &progress {
+            match item {
+                Progress::Committed { event, .. } => match &**event {
+                    Event::ModelCallStarted(started) => attempts.push((
+                        started.attempt,
+                        started.request.is_some(),
+                        String::new(),
+                        "open",
+                    )),
+                    Event::ModelCallFinished(finished) => {
+                        let last = attempts.last_mut().unwrap();
+                        assert_eq!(last.0, finished.attempt);
+                        last.3 = match &finished.outcome {
+                            ModelOutcome::Failed(report) => {
+                                assert!(report.retryable, "{report:?}");
+                                "failed"
+                            }
+                            ModelOutcome::Streamed(_) => "streamed",
+                            other => panic!("{other:?}"),
+                        };
+                    }
+                    _ => {}
+                },
+                Progress::Provisional(item) => {
+                    let last = attempts.last_mut().expect("an item outside a model call");
+                    assert_eq!(last.3, "open", "an item after the attempt's outcome");
+                    if let rig_core::streaming::Item::Event(
+                        rig_core::streaming::StreamEvent::Text { text, .. },
+                    ) = item
+                    {
+                        last.2.push_str(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            attempts,
+            [
+                (1, true, "Half an ans".to_string(), "failed"),
+                (2, false, "hi".to_string(), "streamed"),
+            ]
+        );
+        let Some(Progress::Done(response)) = progress.last() else {
+            panic!("the stream does not end with Done")
+        };
+        assert_eq!(response.output(), "hi");
+        assert_eq!(clock.slept(), [1_000]);
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(
+            kinds(&events(&storage, &r1()).await),
+            [
+                "run_started",
+                "model_call_started",
+                "model_call_finished",
+                "model_call_started",
+                "model_call_finished",
+                "run_finished",
+            ]
+        );
+    });
+}
+
+#[test]
 fn model_retries_follow_the_runs_recorded_policy() {
     block_on(async {
         let clock = TestClock::at(0);
