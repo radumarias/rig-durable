@@ -14,6 +14,7 @@ mod lease;
 mod log;
 mod model;
 pub(crate) mod open;
+pub(crate) mod poll;
 mod tool;
 mod unforce;
 mod watch;
@@ -35,7 +36,8 @@ use crate::id::{RunId, Seq};
 use crate::storage::{Fence, Storage, StoredEvent};
 
 pub(crate) use lease::{renewal_interval, renewed};
-pub(crate) use log::Log;
+pub(crate) use log::{GivenUp, Log};
+pub(crate) use poll::Pollers;
 pub(crate) use watch::{Signal, Waited, Watch};
 
 /// Why the steps stopped without an answer.
@@ -49,6 +51,13 @@ pub(crate) enum Stop {
     /// `finish` appends `RunSuspended`, after the close of the open model call when
     /// there is one, in one transaction (design note, section 14).
     Suspend(Option<ModelCallInterrupted>),
+    /// A submitted call's work will not be done for `retry_after_ms`: `finish`
+    /// appends `RunSuspended` and the take returns `RunError::Parked` (design note,
+    /// section 31).
+    Park {
+        /// The wait before the next poll.
+        retry_after_ms: u64,
+    },
     /// An error about the host: nothing more is written and the run stays open.
     Host(RunError),
     /// A dry replay for a fork reached the model call of its fork point (design note,
@@ -246,6 +255,10 @@ pub(crate) struct Take<'a, S> {
     /// [`Stop::ForkPoint`], and any step that would act live, or commit, stops with
     /// [`RunError::ForkPoint`] (design note, section 30).
     pub(crate) fork_at: Option<u32>,
+    /// The pollers of long tool calls, by tool name (design note, section 31).
+    pub(crate) pollers: &'a Pollers,
+    /// A wait between polls longer than this parks the run.
+    pub(crate) park_after_ms: u64,
 }
 
 impl<S: Storage> Take<'_, S> {
@@ -317,6 +330,16 @@ impl<S: Storage> Take<'_, S> {
             Err(Stop::ForkPoint) => {
                 return Err(RunError::Internal("a dry replay reached `finish`".into()));
             }
+            Err(Stop::Park { retry_after_ms }) => {
+                return match self
+                    .writer
+                    .commit(vec![Event::RunSuspended(RunSuspended {})])
+                    .await
+                {
+                    Ok(()) => Err(RunError::Parked { retry_after_ms }),
+                    Err(error) => Err(error.into_error()),
+                };
+            }
             Err(Stop::Suspend(close)) => {
                 let events = close
                     .map(Event::ModelCallInterrupted)
@@ -333,7 +356,10 @@ impl<S: Storage> Take<'_, S> {
                 (Err(failure), close)
             }
         };
-        let close = close.or_else(|| self.writer.log.close_open_intent());
+        let (close, given_up) = match close {
+            Some(close) => (Some(close), None),
+            None => self.close_open(),
+        };
         let finished = Event::RunFinished(RunFinished {
             summary: summary(&result, run),
             outcome: result.clone(),
@@ -343,7 +369,13 @@ impl<S: Storage> Take<'_, S> {
             .commit(close.into_iter().chain([finished]).collect())
             .await
         {
-            Ok(()) => return result.map_err(RunError::Failed),
+            Ok(()) => {
+                // Only once the close is committed (design note, section 31).
+                if let Some(given_up) = given_up {
+                    self.give_up(&given_up).await;
+                }
+                return result.map_err(RunError::Failed);
+            }
             Err(CommitError::Host(error)) => return Err(error),
             Err(CommitError::Unrecordable { kind, error }) => unrecordable(kind, &error),
         };
@@ -355,14 +387,29 @@ impl<S: Storage> Take<'_, S> {
             summary: summary(&result, run),
             outcome: result,
         });
-        let close = self.writer.log.close_open_intent();
+        let (close, given_up) = self.close_open();
         match self
             .writer
             .commit(close.into_iter().chain([finished]).collect())
             .await
         {
-            Ok(()) => Err(RunError::Failed(failure)),
+            Ok(()) => {
+                if let Some(given_up) = given_up {
+                    self.give_up(&given_up).await;
+                }
+                Err(RunError::Failed(failure))
+            }
             Err(CommitError::Host(error) | CommitError::Unrecordable { error, .. }) => Err(error),
+        }
+    }
+}
+
+impl<S> Take<'_, S> {
+    /// The close of the open intent, and the submitted call it gives up, if any.
+    fn close_open(&self) -> (Option<Event>, Option<GivenUp>) {
+        match self.writer.log.close_open_intent() {
+            Some((close, given_up)) => (Some(close), given_up),
+            None => (None, None),
         }
     }
 }

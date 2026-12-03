@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::*;
 use crate::agent::{DurableAgent, DurableOptions, RunInput};
-use crate::event::{RunResumed, RunSuspended, ToolCallFinished};
+use crate::event::{RunResumed, RunSuspended, ToolCallFinished, ToolCallSubmitted};
 use crate::id::RunId;
 use crate::memory::MemoryStorage;
 use crate::storage::Storage;
@@ -101,6 +101,17 @@ fn model_started(events: &[Event], attempt: u32, request: bool) -> Event {
         started.request = None;
     }
     Event::ModelCallStarted(started)
+}
+
+/// The tool call's handle, of attempt `attempt`.
+fn submitted(attempt: u32) -> Event {
+    Event::ToolCallSubmitted(ToolCallSubmitted {
+        turn: 1,
+        index: 0,
+        attempt,
+        handle: json!("job-1"),
+        deadline_ms: 100,
+    })
 }
 
 /// The tool call's intent, as attempt `attempt`.
@@ -379,7 +390,7 @@ fn an_open_call_is_closed_only_once_read() {
     );
     let attempts = replayed.tool_attempts(1, 0);
     assert!(attempts[0].end.is_none(), "open");
-    let Some(Event::ToolCallInterrupted(closed)) = replayed.close_open_intent() else {
+    let Some((Event::ToolCallInterrupted(closed), None)) = replayed.close_open_intent() else {
         panic!("no close")
     };
     assert_eq!((closed.turn, closed.index, closed.attempt), (1, 0, 1));
@@ -390,13 +401,116 @@ fn an_open_call_is_closed_only_once_read() {
     assert!(replayed.enter_model(1).unwrap());
     assert!(matches!(
         replayed.close_open_intent(),
-        Some(Event::ModelCallInterrupted(ModelCallInterrupted {
-            turn: 1,
-            attempt: 1
-        }))
+        Some((
+            Event::ModelCallInterrupted(ModelCallInterrupted {
+                turn: 1,
+                attempt: 1
+            }),
+            None
+        ))
     ));
     // After the take's own appends, the cursor stays at the end.
     replayed.push(Seq::new(3), model_interrupted(1, 1));
     assert!(replayed.unread().is_none());
     assert!(replayed.close_open_intent().is_none());
+}
+
+#[test]
+fn the_grammar_of_a_submitted_call() {
+    let log = unbroken();
+    let at_handle = [&log[..4], &[submitted(1)]].concat();
+    check(at_handle.clone()).unwrap();
+    // While its handle is open: resumes and suspends, then its close.
+    let mut waited = at_handle.clone();
+    waited.extend([suspended(), resumed(), resumed(), suspended(), resumed()]);
+    check(waited.clone()).unwrap();
+    let mut done = waited.clone();
+    done.push(log[4].clone());
+    done.extend(log[5..].iter().cloned());
+    check(done).unwrap();
+    let mut given_up = waited.clone();
+    given_up.push(tool_interrupted(1, 0, 1, Some(interrupted("add"))));
+    check(given_up).unwrap();
+    // A `Safe` rerun that submits.
+    let mut rerun = log[..4].to_vec();
+    rerun.extend([
+        tool_interrupted(1, 0, 1, None),
+        tool_started(&log, 2),
+        submitted(2),
+    ]);
+    check(rerun).unwrap();
+
+    // Only directly after its own intent, once.
+    breaks(
+        [&log[..4], &[resumed(), submitted(1)]].concat(),
+        6,
+        "tool_call_submitted only directly after the intent",
+    );
+    breaks(
+        [&at_handle[..], &[submitted(1)]].concat(),
+        6,
+        "tool_call_submitted only directly after the intent",
+    );
+    breaks(
+        [&log[..4], &[submitted(2)]].concat(),
+        5,
+        "tool_call_submitted only directly after the intent",
+    );
+    breaks(
+        [&log[..], &[submitted(1)]].concat(),
+        8,
+        "tool_call_submitted only directly after the intent",
+    );
+    // Polled, never run again; no suspend while a call without a handle is open; no
+    // new step while the handle is open.
+    breaks(
+        [&at_handle[..], &[tool_interrupted(1, 0, 1, None)]].concat(),
+        6,
+        "a submitted call is polled, never run again",
+    );
+    breaks(
+        [&log[..4], &[suspended()]].concat(),
+        5,
+        "run_suspended only while no call is open",
+    );
+    breaks(
+        [&at_handle[..], &[log[5].clone()]].concat(),
+        6,
+        "only run_resumed while a call is open",
+    );
+    // A handle of a closed call is gone with it: a suspend after the next intent is
+    // refused.
+    let mut next = log[..5].to_vec();
+    next.insert(4, submitted(1));
+    next.extend([log[5].clone(), suspended()]);
+    breaks(next, 8, "run_suspended only while no call is open");
+}
+
+#[test]
+fn a_submitted_call_is_closed_past_its_handle() {
+    let log = unbroken();
+    let waited = [&log[..4], &[submitted(1), suspended(), resumed()]].concat();
+    let mut replayed = Log::replay(numbered(waited.clone())).unwrap();
+    assert!(replayed.enter_model(1).unwrap());
+    assert!(replayed.enter_tool(1, 0, "add", "{\"x\":1,\"y\":2}").unwrap());
+    let attempts = replayed.tool_attempts(1, 0);
+    assert!(attempts[0].submitted.is_some() && attempts[0].end.is_none());
+    let Some((Event::ToolCallInterrupted(closed), Some(given_up))) = replayed.close_open_intent()
+    else {
+        panic!("not closed")
+    };
+    assert_eq!((closed.turn, closed.index, closed.attempt), (1, 0, 1));
+    assert_eq!(given_up.name, "add");
+    assert_eq!(given_up.handle, json!("job-1"));
+
+    // A plain suspended run, and a fresh fork, close nothing.
+    for events in [
+        [&log[..5], &[suspended()]].concat(),
+        [&log[..5], &[suspended(), resumed()]].concat(),
+    ] {
+        let mut replayed = Log::replay(numbered(events)).unwrap();
+        assert!(replayed.enter_model(1).unwrap());
+        assert!(replayed.enter_tool(1, 0, "add", "{\"x\":1,\"y\":2}").unwrap());
+        assert!(replayed.close_open_intent().is_none());
+    }
 }

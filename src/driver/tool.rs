@@ -18,6 +18,7 @@ use crate::event::{
     ToolOutcome, ToolReplay,
 };
 use crate::id::{FencingToken, IdempotencyKey};
+use crate::long::Submitted;
 use crate::storage::Storage;
 
 /// The replay class of a call to `name`, fixed at attempt 1: the run's
@@ -94,7 +95,7 @@ impl<S: Storage> Take<'_, S> {
                         return Ok(result.clone());
                     }
                     Some(ToolEnd::Interrupted(Some(answer))) => return Ok(answer.clone()),
-                    None => Some(last.started.clone()),
+                    None => Some((last.started.clone(), last.submitted.cloned())),
                     // The grammar refuses both in an open log: a fatal outcome is always
                     // followed by `RunFinished`, and the next attempt's intent follows
                     // `answer: None` in its transaction.
@@ -109,6 +110,20 @@ impl<S: Storage> Take<'_, S> {
             // A dry replay stops before a call it would run or close.
             self.not_dry()?;
             match open {
+                // A handle is committed: the work is polled, whatever the call's class
+                // (design note, section 31).
+                Some((open, Some(submitted))) => match self.pollers.get(&open.name).cloned() {
+                    Some(poller) => self.wait_for(&open.name, submitted, poller).await?,
+                    None => {
+                        self.commit(vec![Event::ToolCallInterrupted(ToolCallInterrupted {
+                            turn,
+                            index,
+                            attempt: open.attempt,
+                            answer: Some(Self::no_poller(&open.name)),
+                        })])
+                        .await?;
+                    }
+                },
                 None => {
                     // Suspended before a new intent: nothing more runs.
                     if self.watch.suspending() {
@@ -116,7 +131,7 @@ impl<S: Storage> Take<'_, S> {
                     }
                     self.live_tool_call(run, turn, index, call, None).await?;
                 }
-                Some(open) if open.replay == ToolReplay::Unsafe => {
+                Some((open, None)) if open.replay == ToolReplay::Unsafe => {
                     self.commit(vec![Event::ToolCallInterrupted(ToolCallInterrupted {
                         turn,
                         index,
@@ -127,7 +142,7 @@ impl<S: Storage> Take<'_, S> {
                 }
                 // Run again, as the continuation of the interrupted call: not a point
                 // where `suspend` stops the run before it starts.
-                Some(open) => {
+                Some((open, None)) => {
                     self.live_tool_call(run, turn, index, call, Some(open))
                         .await?
                 }
@@ -256,6 +271,7 @@ impl<S: Storage> Take<'_, S> {
         // The handler under the registration's key now. Rig's driver runs the handler
         // its catalog pinned; they differ only if the key was replaced meanwhile, and
         // then this dispatch fails as `HandlerUnavailable` (design note, section 24).
+        let tool_name = name.clone();
         let answer = match self.agent.handlers().bind(&key) {
             Ok(handle) => {
                 // A running tool may finish within the grace period of a `suspend`;
@@ -271,7 +287,21 @@ impl<S: Storage> Take<'_, S> {
         };
         // Rig's own mapping of dispatch errors (rig-agent, `agent/engine.rs`).
         let result = match answer {
-            Ok(answer) => answer.result,
+            // A tool that started long work publishes its handle (design note, section
+            // 31).
+            Ok(answer) => match answer.context.result::<Submitted>() {
+                Ok(None) => answer.result,
+                Ok(Some(submitted)) => {
+                    return self
+                        .submitted(turn, index, attempt, &tool_name, answer.result, Ok(submitted))
+                        .await;
+                }
+                Err(error) => {
+                    return self
+                        .submitted(turn, index, attempt, &tool_name, answer.result, Err(error))
+                        .await;
+                }
+            },
             Err(report) if report.kind == ErrorKind::Denied => {
                 ToolResult::failed(report.refused().into())
             }

@@ -201,6 +201,13 @@ fn samples() -> Vec<Event> {
                 history: vec![Message::user("Find my notes")],
             }),
         }),
+        Event::ToolCallSubmitted(ToolCallSubmitted {
+            turn: 1,
+            index: 1,
+            attempt: 1,
+            handle: json!({"job": "ci-42"}),
+            deadline_ms: 1_700_000_600_000,
+        }),
     ]
 }
 
@@ -224,7 +231,7 @@ fn round_trip(event: &Event) -> Event {
 #[test]
 fn every_variant_round_trips() {
     let samples = samples();
-    let mut seen = [false; 10];
+    let mut seen = [false; 11];
     for event in &samples {
         // Exhaustive, so that a new variant must get a sample.
         let i = match event {
@@ -238,6 +245,7 @@ fn every_variant_round_trips() {
             Event::ToolCallFinished(_) => 7,
             Event::ToolCallInterrupted(_) => 8,
             Event::RunFinished(_) => 9,
+            Event::ToolCallSubmitted(_) => 10,
         };
         seen[i] = true;
         round_trip(event);
@@ -331,6 +339,16 @@ fn this_crates_shapes_are_fixed() {
                 answer: None,
             }),
             json!({"type": "tool_call_interrupted", "turn": 1, "index": 1, "attempt": 1, "answer": null}),
+        ),
+        (
+            Event::ToolCallSubmitted(ToolCallSubmitted {
+                turn: 1,
+                index: 0,
+                attempt: 2,
+                handle: json!("ci-42"),
+                deadline_ms: 9,
+            }),
+            json!({"type": "tool_call_submitted", "turn": 1, "index": 0, "attempt": 2, "handle": "ci-42", "deadline_ms": 9}),
         ),
     ];
     for (event, expected) in cases {
@@ -565,8 +583,11 @@ fn a_format_1_run_started_is_upcast_with_no_fork() {
         stored(1, kind::RUN_STARTED, body).decode(),
         Err(DecodeError::Json { .. })
     ));
-    // Every other kind reads the same in both formats.
+    // Every other kind of format 1 reads the same as in format 3.
     for event in samples().iter().skip(1) {
+        if matches!(event, Event::ToolCallSubmitted(_)) {
+            continue;
+        }
         let new = event.encode(0).unwrap();
         let v1 = StoredEvent {
             format: 1,
@@ -585,4 +606,40 @@ fn every_kind_has_its_constant() {
         assert_eq!(kind::of(event.kind()), Some(event.kind()));
     }
     assert_eq!(kind::of("run_paused"), None);
+}
+
+#[test]
+fn tool_call_submitted_is_only_in_format_3() {
+    let submitted = samples()
+        .into_iter()
+        .find(|event| matches!(event, Event::ToolCallSubmitted(_)))
+        .unwrap();
+    let new = submitted.encode(0).unwrap();
+    assert_eq!(new.format, 3);
+    for format in [1, 2] {
+        let old = StoredEvent {
+            format,
+            ..StoredEvent::from_new(Seq::new(5), &new)
+        };
+        assert!(matches!(
+            old.decode(),
+            Err(DecodeError::NotInFormat { seq, kind, format: f })
+                if seq == Seq::new(5) && kind == kind::TOOL_CALL_SUBMITTED && f == format
+        ));
+    }
+    // Every other kind of format 2 reads as it is.
+    for event in samples() {
+        if matches!(event, Event::ToolCallSubmitted(_)) {
+            continue;
+        }
+        let new = event.encode(0).unwrap();
+        let v2 = StoredEvent {
+            format: 2,
+            ..StoredEvent::from_new(Seq::new(4), &new)
+        };
+        assert_eq!(
+            serde_json::to_value(v2.decode().unwrap()).unwrap(),
+            serde_json::to_value(&event).unwrap()
+        );
+    }
 }

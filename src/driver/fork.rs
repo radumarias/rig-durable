@@ -133,7 +133,7 @@ pub(crate) async fn dry_replay<S: Storage>(
     match outcome {
         Err(Stop::ForkPoint) => {}
         Err(Stop::Host(error)) => return Err(error),
-        Ok(_) | Err(Stop::Run(_) | Stop::Suspend(_)) => {
+        Ok(_) | Err(Stop::Run(_) | Stop::Suspend(_) | Stop::Park { .. }) => {
             return Err(RunError::ForkPoint { turn });
         }
     }

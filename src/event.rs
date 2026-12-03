@@ -22,8 +22,9 @@ use crate::storage::{NewEvent, StoredEvent};
 /// crate's event structs changes in any way.
 ///
 /// Format 2 added [`RunStarted::fork`]; a format 1 `RunStarted` is read with
-/// `fork: None`. Every other event is the same in both formats.
-pub const LOG_FORMAT: u16 = 2;
+/// `fork: None`. Format 3 added [`ToolCallSubmitted`], which formats 1 and 2 do not
+/// have. Every other event is the same in all three formats.
+pub const LOG_FORMAT: u16 = 3;
 
 /// The exact `rig-agent` version this build pins, recorded in [`Versions`].
 pub const RIG_AGENT_VERSION: &str = "0.47.2";
@@ -44,6 +45,8 @@ pub mod kind {
     pub const MODEL_CALL_INTERRUPTED: &str = "model_call_interrupted";
     /// [`Event::ToolCallStarted`](crate::Event::ToolCallStarted).
     pub const TOOL_CALL_STARTED: &str = "tool_call_started";
+    /// [`Event::ToolCallSubmitted`](crate::Event::ToolCallSubmitted).
+    pub const TOOL_CALL_SUBMITTED: &str = "tool_call_submitted";
     /// [`Event::ToolCallFinished`](crate::Event::ToolCallFinished).
     pub const TOOL_CALL_FINISHED: &str = "tool_call_finished";
     /// [`Event::ToolCallInterrupted`](crate::Event::ToolCallInterrupted).
@@ -61,6 +64,7 @@ pub mod kind {
             MODEL_CALL_FINISHED,
             MODEL_CALL_INTERRUPTED,
             TOOL_CALL_STARTED,
+            TOOL_CALL_SUBMITTED,
             TOOL_CALL_FINISHED,
             TOOL_CALL_INTERRUPTED,
             RUN_FINISHED,
@@ -99,6 +103,9 @@ pub enum Event {
     ModelCallInterrupted(ModelCallInterrupted),
     /// The intent of a tool call.
     ToolCallStarted(ToolCallStarted),
+    /// The tool call started work that outlives it, and returned its handle (design
+    /// note, section 31).
+    ToolCallSubmitted(ToolCallSubmitted),
     /// The tool call returned.
     ToolCallFinished(ToolCallFinished),
     /// Closes a tool call that did not return, or that was never run.
@@ -439,6 +446,26 @@ pub struct ToolCallStarted {
     pub replay: ToolReplay,
 }
 
+/// A tool call started work that outlives the call and published its handle in a
+/// [`Submitted`](crate::Submitted) (design note, section 31). It follows the call's
+/// intent. The call stays open: its [`LongPoll`](crate::LongPoll) is polled until the
+/// work is done, and `ToolCallFinished` closes it with the result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ToolCallSubmitted {
+    /// The call's turn.
+    pub turn: u32,
+    /// The call's index.
+    pub index: u32,
+    /// The call's attempt.
+    pub attempt: u32,
+    /// Finds the work again; given to the poller.
+    pub handle: serde_json::Value,
+    /// When the run stops waiting for the work, in Unix milliseconds on the clock.
+    pub deadline_ms: u64,
+}
+
 /// The tool call returned.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -607,6 +634,16 @@ pub enum DecodeError {
         /// The start id it holds.
         start: String,
     },
+    /// The event is of a kind that its format does not have.
+    #[error("event {seq} is a `{kind}`, which log format {format} does not have")]
+    NotInFormat {
+        /// The event's seq.
+        seq: Seq,
+        /// The event's kind.
+        kind: String,
+        /// The event's format.
+        format: u16,
+    },
     /// The body is not an event of this format. The JSON error is the `source()`.
     #[error("event {seq} does not decode")]
     Json {
@@ -628,6 +665,7 @@ impl Event {
             Event::ModelCallFinished(_) => kind::MODEL_CALL_FINISHED,
             Event::ModelCallInterrupted(_) => kind::MODEL_CALL_INTERRUPTED,
             Event::ToolCallStarted(_) => kind::TOOL_CALL_STARTED,
+            Event::ToolCallSubmitted(_) => kind::TOOL_CALL_SUBMITTED,
             Event::ToolCallFinished(_) => kind::TOOL_CALL_FINISHED,
             Event::ToolCallInterrupted(_) => kind::TOOL_CALL_INTERRUPTED,
             Event::RunFinished(_) => kind::RUN_FINISHED,
@@ -679,7 +717,15 @@ impl StoredEvent {
             source,
         };
         // An older format is decoded with its own structs and upcast here, one version
-        // at a time. Format 1 differs from format 2 only in `RunStarted`.
+        // at a time. Format 1 differs from format 2 only in `RunStarted`; format 2
+        // differs from format 3 only in not having `ToolCallSubmitted`.
+        if self.format < 3 && self.kind == kind::TOOL_CALL_SUBMITTED {
+            return Err(DecodeError::NotInFormat {
+                seq: self.seq,
+                kind: self.kind.clone(),
+                format: self.format,
+            });
+        }
         let event: Event = if self.format == 1 && self.kind == kind::RUN_STARTED {
             match serde_json::from_str(&self.body).map_err(json)? {
                 EventV1::RunStarted(v1) => Event::RunStarted(v1.into()),
