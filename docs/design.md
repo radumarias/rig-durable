@@ -2286,5 +2286,7 @@ design:
 
 Row D-14 weighed five items and gave each a go or no-go: a Durable Object backend,
 forking a run, log compaction, submission states for long tool calls, and a Wasm MCP
-client. The note is [later.md](later.md). Sections 6 and 17 above name D-14 for
+client. The note is [later.md](later.md). Forking (D-15) and long tool calls (D-16) are
+a go and have rows in TASKS.md; the other three are a no-go for now, each with a
+trigger for coming back to it. Sections 6 and 17 above name D-14 for
 snapshots and compaction; later.md section 4 refuses snapshots and defers the rest.

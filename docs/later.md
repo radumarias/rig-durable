@@ -7,8 +7,8 @@ a row in this file" (TASKS.md).
 
 This note takes each item in turn: the problem, a design sketch, the cost, the risks,
 what it depends on, and a go or no-go with reasons. Section numbers like "section 7"
-refer to [design.md](design.md). The proposed rows are at the end, with the questions
-for the advisor.
+refer to [design.md](design.md), and "later.md section 3" to this note. The rows for
+the items that are a go, the decisions and the advisor's review are at the end.
 
 Sources were read on 2026-12-03. They are listed in section 8.
 
@@ -31,9 +31,9 @@ yet is a no-go with a named trigger for coming back to it. A no-go is not a "nev
 | # | Item | Verdict |
 |---|---|---|
 | 2 | Durable Object SQLite backend | No-go now. Revisit when a user asks; it would be its own crate |
-| 3 | Forking a run | Go: `fork` before a turn, for "answer again" without running tools again |
+| 3 | Forking a run | Go (D-15): `fork` before a turn, for "answer again" without running tools again |
 | 4 | Log compaction | No-go now. Snapshots are refused; smaller requests wait for a measured need |
-| 5 | Submission states for long tool calls | Go: a committed handle per long call, polled after a restart instead of "interrupted" |
+| 5 | Submission states for long tool calls | Go (D-16): a committed handle per long call, polled after a restart instead of "interrupted" |
 | 6 | Wasm MCP client as its own crate | No-go. Robsidian has no MCP, and any client can already be a Rig tool |
 
 ## 2. A Durable Object SQLite backend
@@ -96,7 +96,9 @@ D-12. Nothing in the core changes.
 Robsidian cannot use it: the log would hold plaintext on a server, and the agent would
 run off the device. No other user has asked. The trait is open and the conformance
 suite is public, so anyone can build it outside this repo. The facts above show it
-fits without a change to the core. **Revisit when** a user asks for it, or when the
+fits without a change to the core. The trait is already shown open by three backends
+(memory, native SQLite and OPFS); an example crate would add a `workerd` job to CI for
+a deployment robsidian's rules forbid. **Revisit when** a user asks for it, or when the
 owner wants a hosted example. It is then its own crate, as above.
 
 ## 3. Forking a run
@@ -112,48 +114,74 @@ is added twice. The host cannot start from "after turn 1" either: `AgentRun::fro
 takes a prompt and a history, not a state in the middle of a tool loop.
 
 A fork copies the steps before a point into a new run, which goes on from there. Pi
-Durable has forks of a conversation at an entry [5]. The
-tools of the copied steps are never run again, and their results are reused.
+Durable has forks of a conversation at an entry [5]. The tools of the copied steps are
+never run again, and their results are reused.
 
 ### Design sketch
 
 ```rust
 impl<S: Storage> DurableAgent<S> {
     /// Makes run `to` from `from`: its steps before turn `turn`, copied. `to` is then
-    /// an open run; `resume(to)` goes on with turn `turn`'s model call.
-    pub async fn fork(&self, from: &RunId, turn: u32, to: RunId) -> Result<(), RunError>;
+    /// an open run; `resume(to)` goes on with turn `turn`'s model call. Returns the
+    /// tool calls of `from` at and after `turn`, which the fork drops from its log but
+    /// not from the world.
+    pub async fn fork(&self, from: &RunId, turn: u32, to: RunId) -> Result<Forked, RunError>;
 }
+#[non_exhaustive]
+pub struct Forked { pub dropped: Vec<DroppedCall> }
+#[non_exhaustive]
+pub struct DroppedCall { pub turn: u32, pub index: u32, pub name: String,
+                         pub replay: ToolReplay, pub open: bool }
 ```
 
-- **The fork point is a turn.** "Before turn `t`" means after every tool call of turn
-  `t - 1` is answered and before turn `t`'s model call. That is the only point where the
-  machine waits on nothing: no tool index of a batch is half answered (section 3). To
-  answer again, a host forks before the last turn. `t = 1` gives a run with the same
-  prompt and no steps, which is the same as a new `start`.
+- **The fork point is a turn, and the only one.** "Before turn `t`" means after every
+  tool call of turn `t - 1` is answered and before turn `t`'s model call. That is the
+  only point where the machine waits on nothing: no tool index of a batch is half
+  answered (section 3). To answer again, a host forks before the last turn. "Redo one
+  tool call" or "edit its arguments" is a different feature, a person in the loop, and
+  not a fork.
+- **Finding the point.** The fork point is found by a dry replay of the source: the
+  driver feeds the source's events to a machine, as a resume does, without writing,
+  until the machine asks for `CallModel { turn: t }`. A source that diverges, or is
+  `Incompatible`, is refused that way too. A source that finished with a failure can be
+  forked before the failed turn, which is a retry from there.
 - **What is copied.** A new `RunStarted` with the source's prompt, history, spec,
   options, model and versions, a new `start` (section 27), and a new field
   `fork: Option<ForkOrigin { run, start, turn }>` for people and tools that read logs.
-  Then every `Model*` and `Tool*` event of turns below `t`, in order, with its `at_ms`.
-  `RunResumed` and `RunSuspended` are not copied, so the fork starts with no restarts.
-  The fork is written in one `append`, under the fork's own new lease.
+  Then every `Model*` and `Tool*` event of turns below `t`, in order. These are copied
+  as raw rows: `format`, `kind`, `at_ms` and `body` as stored (`NewEvent` allows it).
+  They are never decoded and encoded again, which would stamp the current format on
+  them and serialise Rig types again under the source's `versions`. `RunResumed` and
+  `RunSuspended` are not copied, so the fork starts with no restarts. The fork is
+  written in one `append`, under the fork's own new lease.
 - **What is refused.** A source this build cannot read (`LogTooNew`). A turn `t` that
   the source never asked for, or whose previous turn still has an open intent (the
-  source is running, or crashed there): `RunError::ForkPoint`. A `to` that already
-  exists: `RunIdReused`.
+  source is running, or crashed there): `RunError::ForkPoint`.
+- **Retried forks.** `fork` is retry-safe as `start` is: a `to` that already exists
+  with the same `ForkOrigin` is `Ok`, and with another origin, or as a run that is not a
+  fork, it is `RunIdReused`.
+- **Effects are not undone.** The turns at and after `t` are dropped from the fork's
+  log, not from the world. If the source's turn 2 called `append_to_note`, finished or
+  left open by a crash, and the host forks before turn 2, the model may call it again
+  under the fork's new key, and the text is added twice. Nobody is told "may or may not
+  have taken effect": promise 1 holds per log. So `fork` returns the dropped calls, with
+  their replay class and whether they were left open, and the host can warn or refuse.
+  The docs say: fork after the last effect you want kept.
 - **Replay.** The fork replays with the source's own machine from the same `RunStarted`
   data, so the history check of section 6 holds by construction, and it is checked as
   in every resume. Nothing about replay changes.
 - **Keys.** Copied tool calls are closed and never run again, so their keys, which now
-  carry the fork's `start`, are never used. A new call in the fork has a new key. The
-  fencing token starts at the fork's first epoch.
+  carry the fork's `start`, are never used. A new call in the fork has a key and a
+  fencing token with the fork's `start`, and the token starts at the fork's first epoch.
 - **The source is not touched.** It is only read, and may be running. It may be deleted
   later; the fork does not refer to it.
-- **Log format.** The new `RunStarted` field changes `LOG_FORMAT` to 2. A format 1
-  `RunStarted` is read as `fork: None` (section 13's upcast). A build that reads only
-  format 1 refuses a fork as `LogTooNew`, as it must.
-
-A changed model for the answer ("answer again with the bigger model") is not part of
-this sketch: `RunStarted.model` binds every call of a run (section 6). See question 3.
+- **One model per run.** A fork keeps the source's model. "Answer again with another
+  model" is not in D-15: `ModelChanged` and `set_previous_model` assume one model per
+  run (section 6). A later row could replay with each call's own
+  `ModelCallStarted.model` instead. **Revisit when** a host asks.
+- **Log format.** The new `RunStarted` field changes `LOG_FORMAT` to the next free
+  number (later.md section 7). An older `RunStarted` is read as `fork: None` (section 13's
+  upcast). A build that reads only format 1 refuses a fork as `LogTooNew`, as it must.
 
 ### Cost
 
@@ -163,17 +191,19 @@ two-tool run, resumed and killed at every boundary.
 
 ### Risks
 
-- A fork copies the requests of the copied turns, so its log is as big as the source's.
-  Section 4 makes that cheap for the runs we expect.
+- A fork copies the requests of the copied turns, so its log is as big as the source's
+  prefix (later.md section 4 counts forks).
 - A copied `ToolCallInterrupted { answer: Some(..) }` keeps saying "may or may not have
   taken effect" in the fork. That is still true.
-- The first log format change. It needs the fixture test of section 13 to keep format 1
-  logs readable.
+- The first log format change. Section 13 promises that CI resumes logs written by the
+  previous release, but `tests/` has no such fixture yet. The row first commits logs
+  written by 0.1.0 in format 1, one open and one finished, and a test that resumes
+  them.
 
 ### Depends on
 
-D-12. If item 5 is built too, the two format changes should ship in one release
-(question 5).
+D-12. D-16 also changes the log format; neither needs the other (later.md
+section 7).
 
 ### Verdict: go
 
@@ -225,15 +255,24 @@ was recorded against the original.
 
 A measurement of real runs. Robsidian's P3-07 runs agents with on-device context
 windows of a few thousand tokens. Such a window caps each request, so the log of a run
-of `n` turns is at most `n` times one window.
+of `n` turns is at most `n` times one window. Every fork (section 3) copies its
+source's prefix (later.md section 3), so the bytes a chat keeps grow with its forks
+too.
 
 ### Verdict: no-go now
 
 Section 17 estimates a few megabytes for tens of turns, and a small context window caps
 it further. `delete` already removes finished runs. No host has shown a log or a replay
-that is too slow. **Revisit when** a host measures a log above 8 MB for one run, or a
-resume that takes longer than a second before its first live step. Design 2 is then the
-way, and the measurement belongs in its row.
+that is too slow. **Revisit when** a host measures either of these:
+
+- a resume that takes more than a second before its first live step, measured on
+  wasm32 with OPFS, which is the real threshold;
+- the log of one run, forks counted, above a few megabytes, or growing faster than
+  linearly in its turns.
+
+Design 2 is then the way, and the measurement belongs in its row. **Request to
+robsidian:** P3-07's report gives these two numbers for its longest scripted run. That
+is a change to robsidian's plan, made there by the owner, not by this row.
 
 ## 5. Submission states for long tool calls
 
@@ -260,69 +299,112 @@ holds no process, and runs again when woken [5].
 A long call is split in two effects. Submitting starts the work and returns a handle.
 Polling reads the state of the work by its handle, and has no side effect.
 
-```rust
-pub trait LongTool: WasmCompatSend + WasmCompatSync {
-    /// Starts the work, or finds it again by `key`. A result may come back at once.
-    fn submit<'a>(&'a self, args: &'a str, key: &'a IdempotencyKey, context: &'a ToolContext)
-        -> WasmBoxedFuture<'a, Result<Submitted, ToolResult>>;
-    /// Reads the state of submitted work. Has no side effect, so it may run any number
-    /// of times, also after a restart.
-    fn poll<'a>(&'a self, handle: &'a serde_json::Value, context: &'a ToolContext)
-        -> WasmBoxedFuture<'a, Polled>;
-}
-pub enum Submitted { Handle(serde_json::Value), Done(ToolResult) }
-pub enum Polled { Pending { retry_after_ms: u64, status: Option<String> }, Done(ToolResult) }
-```
+- **Submit is the ordinary Rig tool.** It is dispatched through the handler table, as
+  every tool call is now (section 2.2), so Rig layers see it and a layer's refusal
+  (`Denied`) is honoured. An approval gate such as robsidian's P3-08a then stops it
+  like any other call. The tool reports that it submitted by publishing a value in its
+  result context with rig-core's `ToolContext::insert_result`:
 
-- **Registering.** `DurableAgent::with_long_tool(name, tool)`. The agent must have a
-  Rig tool of that name, which gives the definition the model sees. Calls of that name
-  go to the `LongTool`, not through Rig's handler table.
-- **A new event.** `ToolCallSubmitted { turn, index, attempt, handle }`, between
-  `ToolCallStarted` and `ToolCallFinished`. Its order follows the commit rule: the
-  intent is committed, `submit` runs, the handle is committed, then the driver polls,
-  waiting `retry_after_ms` on the clock between polls. A poll's answer is not an event;
-  only `Done` is, as `ToolCallFinished`. `Submitted::Done` skips the handle.
+  ```rust
+  #[non_exhaustive]
+  pub struct Submitted {
+      pub handle: serde_json::Value,
+      /// When the work is given up, on the clock. From the tool, or an MCP task's TTL.
+      pub deadline_ms: u64,
+  }
+  impl rig_core::tool::ContextValue for Submitted { const KEY: &'static str = "rig_durable.submitted"; }
+  ```
+
+  Today the driver drops `ToolAnswer::context` (section 7). D-16 reads this one key
+  from it. A tool that does not publish `Submitted` returned its result, which is used
+  as now. When it does, the result it returned is ignored.
+- **Poll is registered beside it.** `DurableAgent::with_long_poll(name, poller)` for a
+  tool of that name:
+
+  ```rust
+  pub trait LongPoll: WasmCompatSend + WasmCompatSync {
+      /// Reads the state of submitted work. Must have no side effect.
+      fn poll<'a>(&'a self, handle: &'a serde_json::Value, context: &'a ToolContext)
+          -> WasmBoxedFuture<'a, Polled>;
+      /// Best effort: stop the work when the run gives it up. Default: nothing.
+      fn cancel<'a>(&'a self, handle: &'a serde_json::Value, context: &'a ToolContext)
+          -> WasmBoxedFuture<'a, ()> { Box::pin(async {}) }
+  }
+  pub enum Polled { Pending { retry_after_ms: u64, status: Option<String> }, Done(ToolResult) }
+  ```
+
+  The contract, in its docs: `poll` has no side effect, which is the tool's promise as
+  `idempotent_hint` is. For MCP, `tasks/get` is a status read; `tasks/update` and
+  `tasks/cancel` are not and must never be sent from `poll`. `Done` must be repeatable
+  until it is committed: a kill between `Done` and `ToolCallFinished` polls again. And
+  a frozen worker and its successor may poll the same handle at the same time; the
+  late one is fenced at its commit.
+- **A new event.** `ToolCallSubmitted { turn, index, attempt, handle, deadline_ms }`,
+  between `ToolCallStarted` and `ToolCallFinished`. Its order follows the commit rule:
+  the intent is committed, the tool runs, the handle is committed, then the driver
+  polls, waiting `retry_after_ms` on the clock between polls. A poll's answer is not an
+  event; only `Done` is, as `ToolCallFinished`.
 - **Resume.** An open call with a handle is polled again. This holds for `Unsafe`
   calls too: polling has no side effect, and the work was submitted once. An open call
   with no handle is closed as today (section 7): `Unsafe` is "interrupted", `Safe` runs
-  `submit` again with the same key, which finds the work again.
-- **Suspend.** A call with a committed handle is stopped at once, without the grace of
-  section 14: nothing is lost by stopping a poll. `RunSuspended` is appended. This is
-  the run "parked". The host resumes it at start-up or when it learns that the work is
-  done.
-- **Restart count.** `ToolCallSubmitted` is a committed outcome and starts the count
-  over (section 6). A run that waits through many kills is not ended by them.
+  the tool again with the same key, which finds the work again. After `deadline_ms`,
+  resume does not poll: it closes the call with a failed result ("gave up waiting") and
+  calls `cancel`.
+- **The restart count.** A `RunResumed` whose open call has a committed handle is not
+  counted, as one after `RunSuspended` is not (section 6). Without this, an approval
+  that waits through five kills of the app would end the run at the default
+  `restart_limit`. The bound on a poll that kills the app every time is then the
+  recorded deadline, not the count.
+- **Parking.** A run that polls for hours would hold and renew its lease and never
+  return. So a `Pending` with `retry_after_ms` above `DurableOptions::park_after_ms`
+  parks the run: the driver appends `RunSuspended`, releases the lease and returns
+  `RunError::Suspended`. `suspend` also parks a call with a committed handle at once,
+  without the grace of section 14: nothing is lost by stopping a poll. The host resumes
+  a parked run at start-up or when it learns that the work is done.
+- **The log grammar changes.** Today `RunSuspended` is allowed only while no call is
+  open (the invariants of section 4). D-16 allows it while the open call has a
+  committed handle. Closing an open call, in `finish` and in `abandon`, looks back past
+  `ToolCallSubmitted`, `RunResumed` and `RunSuspended` to the intent, where today it
+  sees an intent only as the last event before the `RunResumed` events. Without this,
+  `RunFinished` would be written over an open call. Ending a run with a handle open,
+  by `abandon`, a deadline or the restart limit, calls `cancel`, best effort, since the
+  work would be orphaned otherwise.
 - **Progress.** `Progress::Submitted` and `Progress::Polled { status }` on the streams,
   not recorded, so a UI can show "waiting for approval".
-- **MCP Tasks.** A later adapter, native only, makes an MCP tool a `LongTool`: `submit`
+- **MCP Tasks.** A later adapter, native only, makes an MCP tool a long tool: the tool
   sends `tools/call` with the Tasks capability, and the server's answer is either a
-  result (`Done`) or a task id (`Handle`); `poll` is `tasks/get`. `input_required`
-  needs an answer from the host and is out of scope for the first version: it is
-  returned to the model as a failed result.
+  result or a task id, published as `Submitted` with the task's TTL as the deadline;
+  `poll` is `tasks/get`. `input_required` needs an answer from the host and is out of
+  scope for the first version: it is returned to the model as a failed result.
 
 ### Cost
 
-One row, Opus xhigh, with the advisor: a new event, a change to resume and suspend,
-and kill tests at the new boundaries (after submit and before the handle is committed,
-after the handle, during a poll, during a suspend while parked). The MCP adapter is a
-second, smaller row.
+One row, Opus xhigh, with the advisor: a new event, a changed grammar and restart
+count, changes to resume, suspend, finish and abandon, and kill tests at the new
+boundaries (after the tool returned and before the handle is committed, after the
+handle, during a poll, between `Done` and its commit, during a suspend while parked).
+It is the larger of the two rows. Its plan, the advisor's first consult, must give the
+grammar and the count rule above.
 
 ### Risks
 
-- **Rig's handler layers are bypassed** for a long tool. An approval gate installed as
-  a layer does not see its calls. The docs must say so; a long tool that needs a gate
-  does it in `submit`. See question 2.
-- **The window between submit and its handle's commit** is the K3 window of section 15.
-  It stays as today: an `Unsafe` long tool that is killed there is "interrupted". A
-  `LongTool` that finds work by key avoids it, and should declare itself `Safe`.
-- **Handles may expire.** An MCP task has a TTL [6]. A poll of an expired handle must
-  come back `Done` with a failed result, not `Pending` forever.
-- **A run parked for days holds no lease**, but it is an open run in `open_runs`. A
-  host that resumes every open run at start-up starts polling them all.
+- **The window between the tool's return and its handle's commit** is the K3 window of
+  section 15. It stays as today: an `Unsafe` long tool that is killed there is
+  "interrupted". A long tool that finds its work by key avoids it, and should declare
+  itself `Safe`.
+- **Handles expire.** An MCP task has a TTL [6]. The deadline is recorded, so resume
+  stops polling after it, and a poll of an expired handle must come back `Done` with a
+  failed result, not `Pending` forever.
+- **A parked run holds no lease**, but it is an open run in `open_runs`. A host that
+  resumes every open run at start-up starts polling them all, and parks the slow ones
+  again.
+- **`cancel` is best effort.** Work whose run was abandoned while the device was
+  offline is not stopped.
 
 ### Depends on
 
-D-12. The MCP adapter also needs D-13.
+D-12. The MCP adapter also needs D-13. D-15 also changes the log format; neither needs
+the other (later.md section 7).
 
 ### Verdict: go
 
@@ -330,7 +412,8 @@ Long tool calls are the one case where promise 2 tells the model "may or may not
 taken effect" about work that is fine. On a phone, killed apps make this common, not
 rare. The design keeps the commit rule and adds one event. Pi Durable and MCP both
 have this, so users will expect it. For robsidian, it is how an agent can wait for the
-user's approval (P3-08a) across a closed app, if that row wants it.
+user's approval (P3-08a) across a closed app, if that row wants it, with the approval
+layer still in front of every submit.
 
 The MCP Tasks adapter is a **no-go now**: robsidian uses no MCP, D-13 is not merged,
 and Tasks is an extension that few servers support yet [6]. **Revisit when** D-13 is
@@ -385,22 +468,26 @@ to change for it. A crate of our own would add maintenance and no capability. **
 when** robsidian plans MCP tools, or `rig-rmcp` supports wasm32, in which case the
 `mcp` feature simply stops being native only.
 
-## 7. Proposed rows
+## 7. Rows
 
-For TASKS.md, under "After 0.1", once the note is reviewed. Model and effort follow
-"How models and effort were chosen".
+D-15 and D-16 are in TASKS.md under "After 0.1". Model and effort follow "How models
+and effort were chosen".
 
 | ID | Work | Model | Effort | Fable | Needs | Done when |
 |---|---|---|---|---|---|---|
-| D-15 | Forking a run (later.md section 3): `DurableAgent::fork(from, turn, to)` copies the steps before turn `turn` into a new open run; `RunStarted.fork`; `LOG_FORMAT` 2 with an upcast of format 1 | Opus | xhigh | advise | D-12 | A fork before the last turn of the two-tool run gives a second answer and runs no tool again; the kill tests pass on the fork; a format 1 log still resumes |
-| D-16 | Long tool calls (later.md section 5): `LongTool` with `submit` and `poll`, `ToolCallSubmitted`, resume polls a submitted call, `suspend` parks it at once, the restart count resets on it | Opus | xhigh | advise | D-12 | A long `Unsafe` call killed after its handle is committed is polled after resume and its result reaches the model; the kill tests at the new boundaries pass; no `submit` runs twice for an `Unsafe` tool |
+| D-15 | Forking a run (later.md section 3): `DurableAgent::fork(from, turn, to)` copies the raw rows of the steps before turn `turn` into a new open run, found by a dry replay of the source, and returns the dropped calls; `RunStarted.fork`; the next free `LOG_FORMAT`, with an upcast; first, fixture logs written by 0.1.0 | Opus | xhigh | advise | D-12 | A fork before the last turn of the two-tool run gives a second answer and runs no tool again, and returns the dropped calls; the source's stored rows are unchanged; a fork at an open intent is refused; a new call's key and fencing token carry the fork's `start`; a fork of a fork and a retried `fork` work; the kill tests pass on the fork; the 0.1.0 fixture logs, open and finished, still resume |
+| D-16 | Long tool calls (later.md section 5): a tool publishes `Submitted { handle, deadline_ms }` in its result context, dispatched through Rig's handler table; `LongPoll` registered beside it; `ToolCallSubmitted`; resume polls a submitted call; a resume with a handle open is not a restart; parking with `RunSuspended`; finish and abandon close a submitted call and `cancel` it; the next free `LOG_FORMAT` | Opus | xhigh | advise | D-12 | A long `Unsafe` call killed after its handle is committed is polled after resume and its result reaches the model, and its tool never runs twice; a `Safe` call killed before its handle runs again with the same key; more kills than `restart_limit` while pending do not end the run; a takeover while polling does not run the tool again; abandon and the deadline close a submitted call; a refusing layer stops the tool; the kill tests at the new boundaries pass |
 
-D-15 and D-16 both change `LOG_FORMAT`. Shipped in one release, they can share format 2
-(question 5).
+**Log format numbers.** D-15 and D-16 do not depend on each other, and either may merge
+first. Each takes the next free `LOG_FORMAT` when it merges: 2 for the first, 3 for the
+second. 0.1.0 is published and robsidian follows the git repo, so a format never
+changes in place once merged, and one release does not tie the two rows together. A
+format whose only change is a new event kind has an upcast that changes nothing. The
+row merged first also adds the fixture logs of 0.1.0 if they are not there yet.
 
-Not proposed, with their triggers in the sections above: the Durable Object backend
-(section 2), log compaction (section 4), the MCP Tasks adapter (section 5) and a Wasm
-MCP client (section 6).
+Not proposed, with their triggers in later.md: the Durable Object backend (section 2),
+log compaction (section 4), the MCP Tasks adapter (section 5), a Wasm MCP client
+(section 6), and a fork with another model (section 3).
 
 ## 8. Sources
 
@@ -429,25 +516,45 @@ MCP client (section 6).
    3.12.1, `worker` 0.9.0. `rig-rmcp`'s dependencies on `rmcp` and `tokio` are under
    `cfg(not(target_family = "wasm"))`.
 
-## 9. Questions for the advisor
+## 9. Decisions
 
-1. Is "before turn `t`" the right and only fork point? A fork inside a batch of tool
-   calls would need answers for some indexes and not others, which section 3 forbids.
-   Is there a use for forking after a tool call that this misses?
-2. A `LongTool` bypasses Rig's handler table, so Rig layers such as an approval gate do
-   not see it. Is that acceptable for a first version, or should `submit` go through
-   the table with the handle passed back some other way?
-3. Should `fork` allow a different model for the fork ("answer again with another
-   model")? It would mean the fork's `RunStarted.model` differs from the model of its
-   copied requests, which section 6 now treats as one model per run.
-4. Should resume poll an `Unsafe` long call whose handle is committed? The sketch says
-   yes, because polling has no side effect. Is there a case where a poll is not a pure
-   read, for example an MCP server that starts work on `tasks/get`?
-5. D-15 and D-16 both change `LOG_FORMAT`. Should they ship in one release with one
-   format 2, which ties them together, or as formats 2 and 3?
-6. The no-go triggers for compaction (a run log above 8 MB, a resume over a second
-   before its first live step): are these the right thresholds, and should robsidian's
-   P3-07 be asked to report them?
-7. The Durable Object backend: is a no-go right, given that the API review named it as
-   the reason `Storage` is open? Or is a small example crate worth it to prove the
-   trait fits a third backend?
+The questions put to the advisor, and its answers, taken as the decisions:
+
+1. **The fork point.** Before a turn is the right and only point. Redoing one tool
+   call or editing its arguments is a different feature. A source that finished with a
+   failure may be forked before the failed turn (later.md section 3).
+2. **Layers and long calls.** Bypassing the handler table is not acceptable: it would
+   skip an approval gate. The tool runs through the table, reports its handle in its
+   result context, and only `poll` is registered beside it (later.md section 5).
+3. **A fork with another model.** Not in D-15. Revisit when a host asks (later.md section 3).
+4. **Polling an `Unsafe` call with a committed handle.** Yes. A pure `poll` is the
+   tool's promise, as `idempotent_hint` is. For MCP, only `tasks/get` may be sent from
+   `poll` (later.md section 5).
+5. **Log format numbers.** Separate numbers; the row merged second takes the next free
+   one (later.md section 7).
+6. **The compaction trigger.** A resume over one second to its first live step on
+   wasm32 with OPFS, or a run's log above a few megabytes or growing faster than
+   linearly. Robsidian's P3-07 is asked to report both (later.md section 4).
+7. **The Durable Object backend.** No-go is right. The trait is already shown open by
+   three backends and a public conformance suite (later.md section 2).
+
+## 10. Advisor review
+
+The advisor reviewed the note once before the rows were added. It found the five
+verdicts right and the cited facts current, and three points in the two "go" sketches
+that did not hold against the code.
+
+| # | Point | Done |
+|---|---|---|
+| 1 | Blocking. A parked long call is ended by the restart limit: `ToolCallSubmitted` resets the count once and nothing is committed while polling. Closing an open call sees only an intent as the last event, so `RunFinished` would be written over a submitted call, in `finish` and in `abandon`. `RunSuspended` is allowed only while no call is open | A resume with a handle open is not counted; the bound is a recorded `deadline_ms`; closing looks back past `ToolCallSubmitted` to the intent; the grammar change is stated (later.md section 5) |
+| 2 | Blocking. A `LongTool` outside the handler table skips Rig's layers, so an approval gate would not stop its submit: a hole in robsidian's privacy rule | Submit is the ordinary Rig tool through the table, reporting `Submitted` with `insert_result`; only `LongPoll` is registered beside it; a refusing layer is in D-16's "Done when" (later.md sections 5, 7) |
+| 3 | Blocking. A fork can repeat an effect the source made at or after the fork point, and nobody is told | Stated; `fork` returns `Forked { dropped }`; the docs say to fork after the last effect to keep; in D-15's "Done when" (later.md sections 3, 7) |
+| 4 | Copy raw rows, never decode and encode; find the fork point by a dry replay | Done (later.md section 3) |
+| 5 | `fork` retry-safe like `start` | Same `ForkOrigin` is `Ok`, else `RunIdReused` (later.md section 3) |
+| 6 | `poll` contract: `Done` repeatable until committed; concurrent polls by a frozen worker and its successor | Stated (later.md section 5) |
+| 7 | A run polling for hours holds its lease; ending a run with a handle open orphans the work | `park_after_ms` parks with `RunSuspended` and `RunError::Suspended`; optional `cancel` on abandon, deadline and restart limit (later.md section 5) |
+| 8 | No fixture logs of the previous release exist, though section 13 promises them | The row merged first commits 0.1.0 logs, open and finished, and a test that resumes them (later.md sections 3, 7) |
+| 9 | "Done when" additions for D-15 and D-16 | All added (later.md section 7) |
+| 10 | D-16 is the larger row; its plan must give the grammar and the count rule | Kept as one row; stated in its cost (later.md section 5) |
+| 11 | 8 MB is the Durable Object row limit, an odd anchor for a log; forks copy logs | Trigger reworded; forks counted (later.md section 4) |
+| Q1-Q7 | Answers | Taken as decisions (later.md section 9) |
