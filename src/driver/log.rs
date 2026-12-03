@@ -16,7 +16,7 @@ use rig_core::tool::ToolResult;
 use crate::error::RunError;
 use crate::event::{
     Event, ModelCallInterrupted, ModelOutcome, RunStarted, ToolCallInterrupted, ToolCallStarted,
-    ToolOutcome,
+    ToolCallSubmitted, ToolOutcome,
 };
 use crate::id::Seq;
 
@@ -66,8 +66,24 @@ impl ModelAttempt<'_> {
 pub(crate) struct ToolAttempt<'a> {
     /// The attempt's intent.
     pub(crate) started: &'a ToolCallStarted,
+    /// The handle of the work the attempt submitted, if it did.
+    pub(crate) submitted: Option<&'a ToolCallSubmitted>,
     /// How the attempt ended; `None` while it is open.
     pub(crate) end: Option<ToolEnd<'a>>,
+}
+
+/// A submitted call that the close of an open intent gives up: its tool's name and its
+/// handle, for the poller's `cancel` once the close is committed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GivenUp {
+    /// The call's tool.
+    pub(crate) name: String,
+    /// The call's turn.
+    pub(crate) turn: u32,
+    /// The call's index.
+    pub(crate) index: u32,
+    /// The work's handle.
+    pub(crate) handle: serde_json::Value,
 }
 
 /// How a tool call attempt ended.
@@ -111,6 +127,10 @@ pub(crate) fn describe(event: &Event) -> String {
         Event::ToolCallStarted(e) => format!(
             "tool_call_started turn {} index {} attempt {} of `{}` with {}",
             e.turn, e.index, e.attempt, e.name, e.args
+        ),
+        Event::ToolCallSubmitted(e) => format!(
+            "tool_call_submitted turn {} index {} attempt {}",
+            e.turn, e.index, e.attempt
         ),
         Event::ToolCallFinished(e) => format!(
             "tool_call_finished turn {} index {} attempt {}",
@@ -265,6 +285,7 @@ impl Log {
             },
             |event| match event {
                 Event::ToolCallStarted(e) => e.turn == turn && e.index == index,
+                Event::ToolCallSubmitted(e) => e.turn == turn && e.index == index,
                 Event::ToolCallFinished(e) => e.turn == turn && e.index == index,
                 Event::ToolCallInterrupted(e) => e.turn == turn && e.index == index,
                 _ => false,
@@ -333,7 +354,21 @@ impl Log {
                 Event::ToolCallStarted(started)
                     if started.turn == turn && started.index == index =>
                 {
-                    attempts.push(ToolAttempt { started, end: None });
+                    attempts.push(ToolAttempt {
+                        started,
+                        submitted: None,
+                        end: None,
+                    });
+                }
+                Event::ToolCallSubmitted(submitted)
+                    if submitted.turn == turn && submitted.index == index =>
+                {
+                    if let Some(attempt) = attempts
+                        .iter_mut()
+                        .find(|a| a.started.attempt == submitted.attempt)
+                    {
+                        attempt.submitted = Some(submitted);
+                    }
                 }
                 Event::ToolCallFinished(finished)
                     if finished.turn == turn && finished.index == index =>
@@ -363,28 +398,55 @@ impl Log {
 
     /// The event that closes the intent left open at the end of the events read, if one is:
     /// `ModelCallInterrupted` for a model call, `ToolCallInterrupted` with the
-    /// interrupted result for a tool call (design note, sections 6 and 7).
-    pub(crate) fn close_open_intent(&self) -> Option<Event> {
+    /// interrupted result for a tool call (design note, sections 6 and 7). It looks
+    /// back past `RunResumed`, and past `RunSuspended` and `ToolCallSubmitted` to a
+    /// submitted call, which it returns too, for `cancel` (design note, section 31).
+    pub(crate) fn close_open_intent(&self) -> Option<(Event, Option<GivenUp>)> {
         // Only what was read: an unread event is a divergence, which the commit of the
         // close reports.
+        let mut suspended = false;
+        let mut submitted: Option<&ToolCallSubmitted> = None;
         for (_, event) in self.events[..self.next].iter().rev() {
             match event {
-                Event::ModelCallStarted(started) => {
-                    return Some(Event::ModelCallInterrupted(ModelCallInterrupted {
-                        turn: started.turn,
-                        attempt: started.attempt,
-                    }));
+                Event::RunResumed(_) if submitted.is_none() => {}
+                Event::RunSuspended(_) if submitted.is_none() => suspended = true,
+                Event::ToolCallSubmitted(e) if submitted.is_none() => submitted = Some(e),
+                // A suspended run has no open call, unless it has a handle.
+                Event::ModelCallStarted(started) if !suspended && submitted.is_none() => {
+                    return Some((
+                        Event::ModelCallInterrupted(ModelCallInterrupted {
+                            turn: started.turn,
+                            attempt: started.attempt,
+                        }),
+                        None,
+                    ));
                 }
                 Event::ToolCallStarted(started) => {
-                    return Some(Event::ToolCallInterrupted(ToolCallInterrupted {
-                        turn: started.turn,
-                        index: started.index,
-                        attempt: started.attempt,
-                        answer: Some(interrupted(&started.name)),
-                    }));
+                    let given_up = match submitted {
+                        Some(e)
+                            if (e.turn, e.index, e.attempt)
+                                == (started.turn, started.index, started.attempt) =>
+                        {
+                            Some(GivenUp {
+                                name: started.name.clone(),
+                                turn: started.turn,
+                                index: started.index,
+                                handle: e.handle.clone(),
+                            })
+                        }
+                        None if !suspended => None,
+                        _ => return None,
+                    };
+                    return Some((
+                        Event::ToolCallInterrupted(ToolCallInterrupted {
+                            turn: started.turn,
+                            index: started.index,
+                            attempt: started.attempt,
+                            answer: Some(interrupted(&started.name)),
+                        }),
+                        given_up,
+                    ));
                 }
-                // A suspended run has no open call.
-                Event::RunResumed(_) => {}
                 _ => return None,
             }
         }
@@ -410,8 +472,12 @@ struct Grammar<'a> {
     /// The last tool step: its turn, index, last attempt, attempt 1, and whether the
     /// last attempt is open.
     tool: Option<(u32, u32, u32, &'a ToolCallStarted, bool)>,
+    /// Whether the last tool attempt has a handle (design note, section 31).
+    submitted: bool,
     /// After `ToolCallInterrupted { answer: None }`: the intent that must come next.
     rerun: Option<(u32, u32, u32)>,
+    /// The intent the previous event was, if it was one: a handle follows it directly.
+    just_started: Option<(u32, u32, u32)>,
 }
 
 /// Checks that the events of an open run follow the grammar the steps read them by
@@ -450,6 +516,11 @@ impl<'a> Grammar<'a> {
             || matches!(self.tool, Some((_, _, _, _, true)))
     }
 
+    /// Whether the open call is a tool call with a handle.
+    fn pending(&self) -> bool {
+        self.submitted && matches!(self.tool, Some((_, _, _, _, true)))
+    }
+
     /// Takes one event, or says which rule it breaks.
     fn next(&mut self, event: &'a Event) -> Result<(), String> {
         let Some(started) = self.started else {
@@ -462,6 +533,7 @@ impl<'a> Grammar<'a> {
             };
         };
         let rerun = self.rerun.take();
+        let just_started = self.just_started.take();
         if let Some((turn, index, attempt)) = rerun {
             match event {
                 Event::ToolCallStarted(e)
@@ -478,8 +550,8 @@ impl<'a> Grammar<'a> {
             Event::RunStarted(_) => Err("run_started only first".into()),
             Event::RunFinished(_) => Err("no run_finished in an open run".into()),
             Event::RunResumed(_) => Ok(()),
-            Event::RunSuspended(_) if self.open() => {
-                Err("run_suspended only while no call is open".into())
+            Event::RunSuspended(_) if self.open() && !self.pending() => {
+                Err("run_suspended only while no call is open, or a submitted one".into())
             }
             Event::RunSuspended(_) => Ok(()),
             Event::ModelCallStarted(e) => {
@@ -547,6 +619,8 @@ impl<'a> Grammar<'a> {
                         return Err(format!("a tool call after index {index} of its turn"));
                     }
                     self.tool = Some((e.turn, e.index, 1, e, true));
+                    self.submitted = false;
+                    self.just_started = Some((e.turn, e.index, 1));
                     return Ok(());
                 }
                 // A rerun, in the transaction of its interrupted attempt.
@@ -560,6 +634,8 @@ impl<'a> Grammar<'a> {
                             && first.replay == e.replay =>
                     {
                         self.tool = Some((turn, index, e.attempt, first, true));
+                        self.submitted = false;
+                        self.just_started = Some((turn, index, e.attempt));
                         Ok(())
                     }
                     _ => Err("a later tool attempt repeats attempt 1 after its close".into()),
@@ -571,7 +647,21 @@ impl<'a> Grammar<'a> {
                 }
                 self.close_tool(e.turn, e.index, e.attempt)
             }
+            Event::ToolCallSubmitted(e) => {
+                if just_started != Some((e.turn, e.index, e.attempt)) {
+                    return Err(format!(
+                        "tool_call_submitted only directly after the intent of turn {} \
+                         index {} attempt {}",
+                        e.turn, e.index, e.attempt
+                    ));
+                }
+                self.submitted = true;
+                Ok(())
+            }
             Event::ToolCallInterrupted(e) => {
+                if e.answer.is_none() && self.pending() {
+                    return Err("a submitted call is polled, never run again".into());
+                }
                 self.close_tool(e.turn, e.index, e.attempt)?;
                 if e.answer.is_none() {
                     self.rerun = Some((e.turn, e.index, e.attempt + 1));

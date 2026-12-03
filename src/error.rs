@@ -38,6 +38,18 @@ pub enum RunError {
     /// the lease, and nothing was written.
     #[error("the run was suspended")]
     Suspended,
+    /// The run parked itself: a submitted tool call's poller said the work will not be
+    /// done for `retry_after_ms`, longer than
+    /// [`DurableOptions::park_after_ms`](crate::DurableOptions::park_after_ms) (design
+    /// note, section 31). `RunSuspended` is the log's last event and the lease is
+    /// released. The run is open: resume it after `retry_after_ms`, or when the host
+    /// learns that the work is done. A resume before then polls once and parks again,
+    /// adding a `RunResumed` and a `RunSuspended` to the log.
+    #[error("the run is waiting for submitted work; resume it in {retry_after_ms} ms")]
+    Parked {
+        /// How long until the work is worth polling again.
+        retry_after_ms: u64,
+    },
     /// The log does not match the run that this build replays from it: the next
     /// recorded event is not the step the machine asks for, events are left over, or
     /// the log breaks its grammar. The log is damaged, or was written by a build whose

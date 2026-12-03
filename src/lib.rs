@@ -88,7 +88,11 @@
 //! continue a run that a crash, a dropped future or [`DurableAgent::suspend`] stopped, by
 //! replaying its log, and [`DurableAgent::abandon`] ends one that cannot go on.
 //! [`DurableAgent::fork`] makes a new run from the steps of another before a turn, to
-//! answer again without running the earlier tools again. A run is
+//! answer again without running the earlier tools again. A tool whose work outlives
+//! the call (a CI job, a person's approval) publishes a [`Submitted`] handle, and a
+//! [`LongPoll`] registered with [`DurableAgent::with_long_poll`] reads the work's state:
+//! after a restart the work is polled again instead of being answered "interrupted",
+//! and a run that would wait long parks itself ([`RunError::Parked`]). A run is
 //! driven by one worker at a time, which holds its lease and renews it while it drives
 //! the run; another worker takes the run over only once the lease has lapsed, and the
 //! first is then fenced out of the log. The design is in the [design note]; the item
@@ -120,6 +124,7 @@ mod driver;
 mod error;
 mod event;
 mod id;
+mod long;
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
 pub mod mcp;
@@ -168,10 +173,11 @@ pub use event::{
     DecodeError, Event, FailureKind, ForkOrigin, LOG_FORMAT, ModelCallFinished,
     ModelCallInterrupted, ModelCallStarted, ModelOutcome, RIG_AGENT_VERSION, RetryPolicy,
     RunFailure, RunFinished, RunOptions, RunResumed, RunStarted, RunSummary, RunSuspended,
-    StreamedAnswer, ToolCallFinished, ToolCallInterrupted, ToolCallStarted, ToolOutcome,
-    ToolReplay, Versions, kind,
+    StreamedAnswer, ToolCallFinished, ToolCallInterrupted, ToolCallStarted, ToolCallSubmitted,
+    ToolOutcome, ToolReplay, Versions, kind,
 };
 pub use id::{FencingToken, IdempotencyKey, RunId, RunIdError, Seq};
+pub use long::{LongPoll, Polled, Submitted};
 pub use memory::{AppendFault, InjectedFault, MemoryStorage};
 #[cfg(all(feature = "opfs", target_arch = "wasm32", target_os = "unknown"))]
 pub use opfs::OpfsStorage;

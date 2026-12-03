@@ -4,7 +4,9 @@
 //! commit `993d13c` (tag `v0.1.0` once the owner makes it) with the generator kept
 //! beside them. Each is a run of the kill world, finished or left open, unary or
 //! streamed; two of them were cut many times and hold every kind of format 1 event.
-//! Each is stored here as it was written and taken by this build.
+//! Each is stored here as it was written and taken by this build. `tests/fixtures/format-2`
+//! holds three logs in format 2, written by `038cfb2`, the last commit that wrote it
+//! (design note, section 31.2): finished, open, and a fork left open.
 
 mod common;
 
@@ -32,13 +34,23 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A format 1 log, written by 0.1.0.
     fn load(name: &'static str) -> Self {
+        Self::load_format(1, name)
+    }
+
+    /// A log of `format`, written by the commit that wrote that format last.
+    fn load_format(format: u16, name: &'static str) -> Self {
         let path = format!(
-            "{}/tests/fixtures/format-1/{name}.json",
+            "{}/tests/fixtures/format-{format}/{name}.json",
             env!("CARGO_MANIFEST_DIR")
         );
         let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(file["commit"], "993d13c");
+        let commit = match format {
+            1 => "993d13c",
+            _ => "038cfb2",
+        };
+        assert_eq!(file["commit"], commit);
         assert_eq!(file["rig_durable"], "0.1.0");
         let rows: Vec<StoredEvent> = file["rows"]
             .as_array()
@@ -137,10 +149,36 @@ fn every_row_of_the_fixtures_decodes() {
     const { assert!(LOG_FORMAT > 1) };
 }
 
+/// The logs written in format 2 by `038cfb2` (design note, section 31.2).
+const FORMAT_2: [&str; 3] = ["finished-unary", "open-unary", "fork-open"];
+
+#[test]
+fn every_row_of_the_format_2_fixtures_decodes() {
+    for name in FORMAT_2 {
+        let fixture = Fixture::load_format(2, name);
+        for row in &fixture.rows {
+            assert_eq!(row.format, 2, "{name}");
+            row.decode()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+    // The fork's `RunStarted` holds its source.
+    let fork = Fixture::load_format(2, "fork-open");
+    let Ok(Event::RunStarted(started)) = fork.rows[0].decode() else {
+        panic!("fork-open")
+    };
+    assert!(started.fork.is_some());
+    const { assert!(LOG_FORMAT > 2) };
+}
+
 #[test]
 fn the_fixtures_resume() {
-    for name in NAMES {
-        let fixture = Fixture::load(name);
+    let all = NAMES
+        .iter()
+        .map(|name| (1, *name))
+        .chain(FORMAT_2.iter().map(|name| (2, *name)));
+    for (format, name) in all {
+        let fixture = Fixture::load_format(format, name);
         let world = &fixture.world;
         let finished = fixture.rows.last().unwrap().kind == kind::RUN_FINISHED;
         let ran = world.run(&Schedule::new(fixture.mode));

@@ -24,14 +24,18 @@ pub use self::fork::{DroppedCall, Forked};
 use self::runs::{Busy, Runs};
 use crate::clock::{Clock, SystemClock};
 use crate::driver::open::{
-    Found, check_formats, classify, close_open, decode, end_unreplayed, restarts_in_a_row,
+    Found, check_formats, classify, close_open, decode, end_unreplayed, pending_restarts,
+    restarts_in_a_row,
 };
+use crate::driver::poll::{cancel, poll_context};
 use crate::driver::{
-    CommitError, Log, Take, Waited, Watch, Writer, append, renewal_interval, renewed,
+    CommitError, GivenUp, Log, Pollers, Take, Waited, Watch, Writer, append, renewal_interval,
+    renewed,
 };
 use crate::error::{BuildError, RunError, failure};
 use crate::event::{Event, FailureKind, RunOptions, RunResumed, RunStarted, Versions, kind};
 use crate::id::{RunId, Seq};
+use crate::long::LongPoll;
 use crate::storage::{Acquired, Lease, Storage, StoredEvent};
 
 /// How a [`DurableAgent`] takes leases and what it records in each new run.
@@ -66,6 +70,22 @@ pub struct DurableOptions {
     /// is dropped. Not recorded: it is the host's policy. The lease is renewed through
     /// it, so it may be longer than `lease_ttl_ms`.
     pub suspend_grace_ms: u64,
+    /// A wait between two polls of a submitted tool call longer than this parks the
+    /// run: it appends `RunSuspended`, releases the lease and returns
+    /// [`RunError::Parked`] (design note, section 31). Not recorded: it is the host's
+    /// policy. `u64::MAX` never parks.
+    pub park_after_ms: u64,
+    /// The takes in a row, crashed, dropped or taken over while a submitted tool call
+    /// is pending, that end the run as `RestartLimit` (design note, section 31). A take
+    /// after a suspend or a park is not counted. Such takes are not restarts, so a run
+    /// can wait for its work through any number of them up to this bound, which stops
+    /// a poll that crashes the app every time. Not recorded: it is the host's policy.
+    ///
+    /// It applies only while such takes have been counted: a run with no submitted
+    /// call pending is never ended by it, even at `0`. A takeover by another worker
+    /// counts like a crash, so a host with many workers that hand runs over often
+    /// should set it above the takeovers it expects during one long call.
+    pub pending_restart_limit: u32,
     /// The time and timers.
     pub clock: Arc<dyn Clock>,
     /// Copied into each new run's `RunStarted`. A run keeps the options it started
@@ -74,14 +94,17 @@ pub struct DurableOptions {
 }
 
 impl Default for DurableOptions {
-    /// A fresh owner id, leases of 30 s, a suspend grace of 5 s, the [`SystemClock`]
-    /// and the default [`RunOptions`].
+    /// A fresh owner id, leases of 30 s, a suspend grace of 5 s, parking after 60 s, a
+    /// pending restart limit of 100, the [`SystemClock`] and the default
+    /// [`RunOptions`].
     fn default() -> Self {
         Self {
             owner: None,
             reclaim_own_leases: false,
             lease_ttl_ms: 30_000,
             suspend_grace_ms: 5_000,
+            park_after_ms: 60_000,
+            pending_restart_limit: 100,
             clock: Arc::new(SystemClock),
             run: RunOptions::default(),
         }
@@ -117,6 +140,21 @@ impl DurableOptions {
         self
     }
 
+    /// The same options parking after a wait of more than `ms` milliseconds between
+    /// polls.
+    #[must_use]
+    pub fn with_park_after_ms(mut self, ms: u64) -> Self {
+        self.park_after_ms = ms;
+        self
+    }
+
+    /// The same options with `limit` takes in a row while a submitted call is pending.
+    #[must_use]
+    pub fn with_pending_restart_limit(mut self, limit: u32) -> Self {
+        self.pending_restart_limit = limit;
+        self
+    }
+
     /// The same options with `clock`.
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -139,6 +177,8 @@ impl fmt::Debug for DurableOptions {
             .field("reclaim_own_leases", &self.reclaim_own_leases)
             .field("lease_ttl_ms", &self.lease_ttl_ms)
             .field("suspend_grace_ms", &self.suspend_grace_ms)
+            .field("park_after_ms", &self.park_after_ms)
+            .field("pending_restart_limit", &self.pending_restart_limit)
             .field("run", &self.run)
             .finish_non_exhaustive()
     }
@@ -199,6 +239,16 @@ pub enum Progress {
         /// The event, boxed: an event is large and most items are small.
         event: Box<Event>,
     },
+    /// A poll of the submitted tool call at `turn` and `index` found its work not done
+    /// (design note, section 31). Not recorded.
+    Polled {
+        /// The call's turn.
+        turn: u32,
+        /// The call's index.
+        index: u32,
+        /// What the poller said, for example "waiting for approval".
+        status: Option<String>,
+    },
     /// The run's answer: last, once `RunFinished` is durable.
     Done(PromptResponse),
 }
@@ -220,6 +270,7 @@ pub struct DurableAgent<S> {
     owner: String,
     reclaim: bool,
     runs: Runs,
+    pollers: Pollers,
 }
 
 impl<S> fmt::Debug for DurableAgent<S> {
@@ -301,7 +352,23 @@ impl<S: Storage> DurableAgent<S> {
             owner,
             reclaim,
             runs: Runs::default(),
+            pollers: Pollers::new(),
         })
+    }
+
+    /// Registers `poller` for the long calls of the tool `name`: a call whose tool
+    /// publishes a [`Submitted`](crate::Submitted) handle is then polled until its work
+    /// is done, also after a restart, instead of being answered "interrupted" (design
+    /// note, section 31). A second poller for one name replaces the first. A name that
+    /// no tool has is not refused, since tools can be registered later.
+    #[must_use]
+    pub fn with_long_poll(
+        mut self,
+        name: impl Into<String>,
+        poller: impl LongPoll + 'static,
+    ) -> Self {
+        self.pollers.insert(name.into(), Arc::new(poller));
+        self
     }
 
     /// Starts run `id` and drives it to its end. The run's model calls are not
@@ -450,17 +517,25 @@ impl<S: Storage> DurableAgent<S> {
                 if !abandonable(&raw)? {
                     return Ok(());
                 }
+                let (close, given_up) = close_open(&raw).unzip();
                 end_unreplayed(
                     &self.storage,
                     &*self.options.clock,
                     id,
                     &lease.fence,
                     raw.last().map_or(Seq::ZERO, |event| event.seq),
-                    close_open(&raw),
+                    close,
                     failure(FailureKind::Abandoned, reason),
                     None,
                 )
-                .await
+                .await?;
+                // Only once the close is committed (design note, section 31). `abandon`
+                // has no tool context: the poller gets the key and the token alone.
+                if let Some(given_up) = given_up.flatten() {
+                    self.give_up(&raw, &ToolContext::new(), &lease, &given_up)
+                        .await;
+                }
+                Ok(())
             })
             .await;
         // On every return path; a release that fails leaves the lease to expire.
@@ -743,24 +818,46 @@ impl<S: Storage> DurableAgent<S> {
             .iter()
             .map(|event| event.kind.as_str())
             .chain([kind::RUN_RESUMED]);
-        let restarts = restarts_in_a_row(kinds);
-        if restarts >= started.options.restart_limit {
-            let failure = failure(
+        let restarts = restarts_in_a_row(kinds.clone());
+        let pending = pending_restarts(kinds);
+        let ended = if restarts >= started.options.restart_limit {
+            Some(failure(
                 FailureKind::RestartLimit,
                 format!("the run was resumed {restarts} times in a row without progress"),
-            );
+            ))
+        } else if pending > 0 && pending >= self.options.pending_restart_limit {
+            Some(failure(
+                FailureKind::RestartLimit,
+                format!(
+                    "the run was resumed {pending} times in a row while it waited for \
+                     submitted work"
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some(failure) = ended {
             let after = resumed.last().map_or(through, |(seq, _)| *seq);
+            let (close, given_up) = close_open(&raw).unzip();
             end_unreplayed(
                 writer.storage,
                 writer.clock,
                 &writer.run,
                 &writer.fence,
                 after,
-                close_open(&raw),
+                close,
                 failure.clone(),
                 writer.progress.as_ref(),
             )
             .await?;
+            if let Some(given_up) = given_up.flatten() {
+                let lease = Lease {
+                    run: writer.run.clone(),
+                    fence: writer.fence.clone(),
+                    expires_at_ms: 0,
+                };
+                self.give_up(&raw, &context, &lease, &given_up).await;
+            }
             return Err(RunError::Failed(failure));
         }
         let versions = Some(started.versions.clone());
@@ -792,6 +889,8 @@ impl<S: Storage> DurableAgent<S> {
             context,
             watch,
             fork_at: None,
+            pollers: &self.pollers,
+            park_after_ms: self.options.park_after_ms,
         };
         let outcome = take.steps(&mut run).await;
         take.finish(&run, outcome).await
@@ -853,6 +952,49 @@ impl<S: Storage> DurableAgent<S> {
                 }
             }
         }
+    }
+}
+
+impl<S: Storage> DurableAgent<S> {
+    /// Cancels the work of a submitted call that a run ended without a replay gave
+    /// up, once the close is committed: at the restart limit or by `abandon`. The
+    /// run's start id is read from its `RunStarted` row; without it, or without a
+    /// poller for the call, nothing is cancelled.
+    async fn give_up(
+        &self,
+        raw: &[StoredEvent],
+        context: &ToolContext,
+        lease: &Lease,
+        given_up: &GivenUp,
+    ) {
+        let Some(poller) = self.pollers.get(&given_up.name) else {
+            return;
+        };
+        let start = raw
+            .first()
+            .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.body).ok())
+            .and_then(|body| body.get("start")?.as_str().map(str::to_owned));
+        let Some(start) = start else {
+            return;
+        };
+        let Ok(context) = poll_context(
+            context,
+            &lease.run,
+            &start,
+            given_up.turn,
+            given_up.index,
+            lease.fence.epoch,
+        ) else {
+            return;
+        };
+        cancel(
+            poller.as_ref(),
+            &given_up.handle,
+            &context,
+            &*self.options.clock,
+            self.options.suspend_grace_ms,
+        )
+        .await;
     }
 }
 

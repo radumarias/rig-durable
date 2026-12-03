@@ -219,6 +219,8 @@ impl<S: Storage> DurableAgent<S> {
             context: ToolContext::new(),
             watch,
             fork_at: Some(turn),
+            pollers: &self.pollers,
+            park_after_ms: self.options.park_after_ms,
         };
         let copied = dry_replay(&mut take, &mut run, turn)
             .await

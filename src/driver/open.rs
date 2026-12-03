@@ -12,7 +12,7 @@ use rig_core::json_utils::to_canonical_string;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::log::divergence;
+use super::log::{GivenUp, divergence};
 use super::tool::interrupted;
 use super::{CommitError, append};
 use crate::agent::{Progress, RunInput};
@@ -132,21 +132,59 @@ fn same_input(first: &StoredEvent, input: &RunInput) -> Result<bool, RunError> {
         && recorded("history") == canonical(serde_json::to_value(&input.history)))
 }
 
-/// The restarts in a row (design note, section 6): the `RunResumed` events since the
-/// last `RunStarted`, `ModelCallFinished` or `ToolCallFinished`, not counting one that
-/// directly follows a `RunSuspended`.
+/// The restarts in a row (design note, sections 6 and 31): the `RunResumed` events
+/// since the last `RunStarted`, `ModelCallFinished`, `ToolCallSubmitted` or
+/// `ToolCallFinished`, not counting one that directly follows a `RunSuspended`, nor one
+/// while the open call has a committed handle: the last kind before it, other than
+/// `RunResumed` and `RunSuspended`, is `ToolCallSubmitted`.
 pub(crate) fn restarts_in_a_row<'a>(kinds: impl IntoIterator<Item = &'a str>) -> u32 {
     let mut restarts = 0u32;
     let mut previous = "";
+    let mut pending = false;
     for kind in kinds {
         match kind {
             kind::RUN_STARTED | kind::MODEL_CALL_FINISHED | kind::TOOL_CALL_FINISHED => {
                 restarts = 0;
+                pending = false;
             }
-            kind::RUN_RESUMED if previous != kind::RUN_SUSPENDED => {
+            kind::TOOL_CALL_SUBMITTED => {
+                restarts = 0;
+                pending = true;
+            }
+            kind::RUN_RESUMED if previous != kind::RUN_SUSPENDED && !pending => {
                 restarts = restarts.saturating_add(1);
             }
-            _ => {}
+            kind::RUN_RESUMED | kind::RUN_SUSPENDED => {}
+            _ => pending = false,
+        }
+        previous = kind;
+    }
+    restarts
+}
+
+/// The restarts in a row while a submitted call is pending (design note, section 31):
+/// the `RunResumed` events since the last `ToolCallSubmitted`, when only `RunResumed`
+/// and `RunSuspended` follow it, not counting one that directly follows a
+/// `RunSuspended`. A parked or suspended wait is never counted; a poll that crashes the
+/// app is, and `DurableOptions::pending_restart_limit` ends it.
+pub(crate) fn pending_restarts<'a>(kinds: impl IntoIterator<Item = &'a str>) -> u32 {
+    let mut restarts = 0u32;
+    let mut previous = "";
+    let mut pending = false;
+    for kind in kinds {
+        match kind {
+            kind::TOOL_CALL_SUBMITTED => {
+                restarts = 0;
+                pending = true;
+            }
+            kind::RUN_RESUMED if pending && previous != kind::RUN_SUSPENDED => {
+                restarts = restarts.saturating_add(1);
+            }
+            kind::RUN_RESUMED | kind::RUN_SUSPENDED => {}
+            _ => {
+                restarts = 0;
+                pending = false;
+            }
         }
         previous = kind;
     }
@@ -165,32 +203,71 @@ struct Head {
     name: String,
 }
 
+/// The head of a `tool_call_submitted` row: its call and handle. It holds no Rig type.
+#[derive(Deserialize)]
+struct SubmittedHead {
+    turn: u32,
+    index: u32,
+    attempt: u32,
+    handle: Value,
+}
+
 /// The event that closes the intent left open at the end of the stored log, read from
 /// its head: `ModelCallInterrupted`, or `ToolCallInterrupted` with the interrupted
-/// result. `None` when no intent is open, and also when the open intent's head does
-/// not parse: the run then ends with `RunFinished` alone, so a corrupt row cannot keep
-/// it from ending.
-pub(crate) fn close_open(raw: &[StoredEvent]) -> Option<Event> {
+/// result, and for a submitted call its name and handle, for `cancel`. It looks back
+/// past `RunResumed`, and past `RunSuspended` and `ToolCallSubmitted` to a submitted
+/// call (design note, section 31). `None` when no intent is open, and also when the
+/// open intent's head does not parse: the run then ends with `RunFinished` alone, so a
+/// corrupt row cannot keep it from ending.
+pub(crate) fn close_open(raw: &[StoredEvent]) -> Option<(Event, Option<GivenUp>)> {
+    let mut suspended = false;
+    let mut submitted: Option<SubmittedHead> = None;
     for event in raw.iter().rev() {
         let open = match event.kind.as_str() {
-            kind::RUN_RESUMED => continue,
-            kind::MODEL_CALL_STARTED | kind::TOOL_CALL_STARTED => event,
+            kind::RUN_RESUMED if submitted.is_none() => continue,
+            kind::RUN_SUSPENDED if submitted.is_none() => {
+                suspended = true;
+                continue;
+            }
+            kind::TOOL_CALL_SUBMITTED if submitted.is_none() => {
+                submitted = Some(serde_json::from_str(&event.body).ok()?);
+                continue;
+            }
+            kind::MODEL_CALL_STARTED if !suspended && submitted.is_none() => event,
+            kind::TOOL_CALL_STARTED if !suspended || submitted.is_some() => event,
             _ => return None,
         };
         let head: Head = serde_json::from_str(&open.body).ok()?;
-        return Some(if open.kind == kind::MODEL_CALL_STARTED {
-            Event::ModelCallInterrupted(ModelCallInterrupted {
-                turn: head.turn,
-                attempt: head.attempt,
-            })
-        } else {
+        if open.kind == kind::MODEL_CALL_STARTED {
+            return Some((
+                Event::ModelCallInterrupted(ModelCallInterrupted {
+                    turn: head.turn,
+                    attempt: head.attempt,
+                }),
+                None,
+            ));
+        }
+        let given_up = match submitted {
+            Some(e) if (e.turn, e.index, e.attempt) == (head.turn, head.index, head.attempt) => {
+                Some(GivenUp {
+                    name: head.name.clone(),
+                    turn: head.turn,
+                    index: head.index,
+                    handle: e.handle,
+                })
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        return Some((
             Event::ToolCallInterrupted(ToolCallInterrupted {
                 turn: head.turn,
                 index: head.index,
                 attempt: head.attempt,
                 answer: Some(interrupted(&head.name)),
-            })
-        });
+            }),
+            given_up,
+        ));
     }
     None
 }
@@ -312,6 +389,117 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_call_is_not_a_restart_but_has_its_own_count() {
+        use kind::*;
+        let submitted = [
+            RUN_STARTED,
+            RUN_RESUMED,
+            MODEL_CALL_FINISHED,
+            TOOL_CALL_STARTED,
+            RUN_RESUMED,
+            TOOL_CALL_INTERRUPTED,
+            TOOL_CALL_STARTED,
+            TOOL_CALL_SUBMITTED,
+        ];
+        let with = |more: &[&'static str]| [&submitted[..], more].concat();
+        // The submit starts the restart count over, and resumes while it is pending
+        // are not restarts.
+        assert_eq!(restarts_in_a_row(with(&[])), 0);
+        assert_eq!(
+            restarts_in_a_row(with(&[RUN_RESUMED, RUN_RESUMED, RUN_RESUMED])),
+            0
+        );
+        assert_eq!(pending_restarts(with(&[RUN_RESUMED, RUN_RESUMED])), 2);
+        // A park or a suspend is not counted, a crash after it is.
+        assert_eq!(
+            pending_restarts(with(&[
+                RUN_SUSPENDED,
+                RUN_RESUMED,
+                RUN_SUSPENDED,
+                RUN_RESUMED
+            ])),
+            0
+        );
+        assert_eq!(
+            pending_restarts(with(&[RUN_SUSPENDED, RUN_RESUMED, RUN_RESUMED])),
+            1
+        );
+        // Once the call is closed without an outcome, restarts count again, from the
+        // submit, and the pending count is gone.
+        let closed = with(&[RUN_RESUMED, TOOL_CALL_INTERRUPTED, RUN_RESUMED]);
+        assert_eq!(restarts_in_a_row(closed.clone()), 1);
+        assert_eq!(pending_restarts(closed), 0);
+        assert_eq!(
+            pending_restarts(with(&[RUN_RESUMED, TOOL_CALL_FINISHED, RUN_RESUMED])),
+            0
+        );
+        assert_eq!(pending_restarts([RUN_STARTED, RUN_RESUMED]), 0);
+    }
+
+    #[test]
+    fn a_submitted_call_is_closed_from_its_heads_past_its_handle() {
+        let tool = Event::ToolCallStarted(ToolCallStarted {
+            turn: 1,
+            index: 0,
+            attempt: 1,
+            call_id: rig_core::message::CallId::from_wire("call-1"),
+            name: "ci".into(),
+            args: "{}".into(),
+            replay: ToolReplay::Unsafe,
+        });
+        let submitted = Event::ToolCallSubmitted(crate::event::ToolCallSubmitted {
+            turn: 1,
+            index: 0,
+            attempt: 1,
+            handle: serde_json::json!({"job": 4}),
+            deadline_ms: 9,
+        });
+        let resumed = Event::RunResumed(RunResumed {
+            owner: "w".into(),
+            epoch: 2,
+        });
+        let suspended = Event::RunSuspended(RunSuspended {});
+        let log = [
+            stored(1, &started()),
+            stored(2, &tool),
+            stored(3, &submitted),
+            stored(4, &suspended),
+            stored(5, &resumed),
+        ];
+        let Some((Event::ToolCallInterrupted(closed), Some(given_up))) = close_open(&log) else {
+            panic!("not closed")
+        };
+        assert_eq!((closed.turn, closed.index, closed.attempt), (1, 0, 1));
+        assert_eq!(given_up.name, "ci");
+        assert_eq!(given_up.handle, serde_json::json!({"job": 4}));
+        // A suspend without a handle before it closes nothing: no call was open.
+        let finished = Event::ToolCallInterrupted(ToolCallInterrupted {
+            turn: 1,
+            index: 0,
+            attempt: 1,
+            answer: None,
+        });
+        assert!(
+            close_open(&[
+                stored(1, &started()),
+                stored(2, &tool),
+                stored(3, &suspended)
+            ])
+            .is_none()
+        );
+        assert!(
+            close_open(&[
+                stored(1, &started()),
+                stored(2, &tool),
+                stored(3, &finished),
+                stored(4, &suspended),
+                stored(5, &resumed)
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
     fn classify_reads_input_formats_and_ends() {
         let input = RunInput::new("hi").with_history([Message::assistant("before")]);
         assert!(matches!(classify(&[], Some(&input)), Ok(Found::Empty)));
@@ -417,13 +605,16 @@ mod tests {
         log[1].body = log[1].body.replacen('{', "{\"unknown\":true,", 1);
         assert!(matches!(
             close_open(&log),
-            Some(Event::ModelCallInterrupted(ModelCallInterrupted {
-                turn: 2,
-                attempt: 3
-            }))
+            Some((
+                Event::ModelCallInterrupted(ModelCallInterrupted {
+                    turn: 2,
+                    attempt: 3
+                }),
+                None
+            ))
         ));
         let log = [stored(1, &started()), stored(2, &tool), stored(3, &resumed)];
-        let Some(Event::ToolCallInterrupted(closed)) = close_open(&log) else {
+        let Some((Event::ToolCallInterrupted(closed), None)) = close_open(&log) else {
             panic!("not closed")
         };
         assert_eq!((closed.turn, closed.index, closed.attempt), (1, 1, 1));

@@ -282,6 +282,9 @@ is a change to robsidian's plan, made there by the owner, not by this row.
 
 ## 5. Submission states for long tool calls
 
+Done in row D-16; design.md section 31 is what was built, and where it differs from
+this section, it wins.
+
 ### Problem
 
 A tool call that takes minutes or hours today holds the run for all of that time. If
