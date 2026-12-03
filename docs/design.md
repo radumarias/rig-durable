@@ -2281,3 +2281,10 @@ design:
   `RunOptions`, `RetryPolicy` and `RunInput` are `#[non_exhaustive]` and built from
   `Default` (or `RunInput::new`) with `with_*` setters; `RetryPolicy` is no longer
   `Copy`.
+
+## 28. What comes later (D-14)
+
+Row D-14 weighed five items and gave each a go or no-go: a Durable Object backend,
+forking a run, log compaction, submission states for long tool calls, and a Wasm MCP
+client. The note is [later.md](later.md). Sections 6 and 17 above name D-14 for
+snapshots and compaction; later.md section 4 refuses snapshots and defers the rest.
