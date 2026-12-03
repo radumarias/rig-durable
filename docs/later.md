@@ -502,6 +502,11 @@ format whose only change is a new event kind has an upcast that changes nothing.
 row merged first adds the fixture logs, written by the 0.1.0 release commit `993d13c`
 (later.md section 3, "Risks"); both rows' "Done when" requires that they still resume.
 
+**The 0.1.0 tag.** The fixture logs were written by the 0.1.0 release commit `993d13c`,
+since no `v0.1.0` tag existed (design.md section 30.7). When the owner makes the tag,
+check that `git diff v0.1.0 993d13c -- src` is empty; if it is not, write the fixtures
+again from the tag.
+
 Not proposed, with their triggers in later.md: the Durable Object backend (section 2),
 log compaction (section 4), the MCP Tasks adapter (section 5), a Wasm MCP client
 (section 6), and a fork with another model (section 3).

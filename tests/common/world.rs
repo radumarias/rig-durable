@@ -1158,6 +1158,11 @@ impl World {
         };
         for seen in &seen {
             let key = seen.key.as_ref().ok_or("a call without a key")?;
+            // A fork never runs a call of the turns it copied.
+            ensure(
+                key.turn >= from_turn,
+                format!("{} ran under {key}, before the fork point", seen.tool),
+            )?;
             ensure(
                 key.start == start && key.run == self.id,
                 format!("{} ran under the key {key} of another run", seen.tool),

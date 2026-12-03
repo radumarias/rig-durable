@@ -135,6 +135,8 @@ impl<S: Storage> DurableAgent<S> {
         turn: u32,
         existing: &[StoredEvent],
     ) -> Result<Forked, RunError> {
+        // A `to` written by a newer build is that build's to read.
+        check_formats(existing)?;
         let Some(origin) = existing.first().and_then(fork_origin) else {
             return Err(RunError::RunIdReused);
         };
@@ -227,9 +229,14 @@ impl<S: Storage> DurableAgent<S> {
         let origin = ForkOrigin::new(from.clone(), started.start.clone(), turn);
         rows.push(fork_started(first, origin, now)?);
         for seq in copied {
-            let row = source.iter().find(|row| row.seq == seq).ok_or_else(|| {
-                RunError::Internal(format!("event {seq} was read but not loaded"))
-            })?;
+            // The source's seqs run from 1 with no gap (the grammar checked the prefix).
+            let row = usize::try_from(seq.get().saturating_sub(1))
+                .ok()
+                .and_then(|position| source.get(position))
+                .filter(|row| row.seq == seq)
+                .ok_or_else(|| {
+                    RunError::Internal(format!("event {seq} was read but not loaded"))
+                })?;
             let kind = kind::of(&row.kind).ok_or_else(|| {
                 RunError::Internal(format!("event {seq} decoded with an unknown kind"))
             })?;

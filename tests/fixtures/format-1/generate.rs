@@ -12,8 +12,8 @@
 //! FIXTURES_OUT=<this directory> cargo test --test generate_fixtures -- --ignored
 //! ```
 //!
-//! Each log is a run of the kill world (`tests/common/world.rs`, which is the same in
-//! 0.1.0 and here), cut by the takes listed for it. Its file holds the stored rows, and,
+//! Each log is a run of the kill world, from that commit's own `tests/common/world.rs`,
+//! cut by the takes listed for it. Its file holds the stored rows, and,
 //! for an open log, what 0.1.0 did when it went on with the run in the same world: the
 //! answer, and the tools it ran.
 
