@@ -1,5 +1,5 @@
 //! MCP tools in durable runs (feature `mcp`, native targets only; design note, section
-//! 28).
+//! 29).
 //!
 //! An MCP server's tools reach a Rig agent through [`rig_rmcp`] as
 //! [`DynamicTool`]s, and a [`DurableAgent`](crate::DurableAgent) records and replays

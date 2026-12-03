@@ -215,7 +215,7 @@ impl<S: Storage> Take<'_, S> {
             self.writer.fence.epoch,
         );
         // An MCP tool sends them to its server in the request's `_meta` (design note,
-        // section 28).
+        // section 29).
         #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
         let meta = crate::mcp::put_meta(&mut context, &idempotency, &token);
         #[cfg(not(all(feature = "mcp", not(target_arch = "wasm32"))))]

@@ -1,4 +1,4 @@
-//! MCP tools in durable runs (row D-13, design note, section 28): a run whose tools are
+//! MCP tools in durable runs (row D-13, design note, section 29): a run whose tools are
 //! an MCP server's, reached through `rig-rmcp` over an in-memory transport, is killed at
 //! every append, as in the kill tests, and resumed by a new process on a new
 //! connection to the same server. No call reaches the server twice unless the host

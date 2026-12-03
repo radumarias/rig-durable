@@ -19,7 +19,7 @@ break. See "Versions and stability" in the README for what is promised across ve
   idempotency key and fencing token in `_meta`, under `mcp::IDEMPOTENCY_KEY_META`
   (`rig-durable/idempotency-key`) and `mcp::FENCING_TOKEN_META`
   (`rig-durable/fencing-token`). Enabling `mcp` on `wasm32` is a compile error. Design
-  note, section 28.
+  note, section 29.
 
 ## [0.1.0] - 2026-12-03
 

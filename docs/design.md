@@ -1152,7 +1152,7 @@ Differs:
 - A `Storage` that forwards calls from the main thread to a worker (section 14).
 - MCP tools (D-13). They go through the same tool path; their annotations come from the
   MCP server, so a host may want to trust `idempotent_hint` only for servers it knows. Done in
-  D-13: section 28.
+  D-13: section 29.
 
 ## 18. Decisions for the owner
 
@@ -2283,7 +2283,16 @@ design:
   `Default` (or `RunInput::new`) with `with_*` setters; `RetryPolicy` is no longer
   `Copy`.
 
-## 28. Changes made by D-13
+## 28. What comes later (D-14)
+
+Row D-14 weighed five items and gave each a go or no-go: a Durable Object backend,
+forking a run, log compaction, submission states for long tool calls, and a Wasm MCP
+client. The note is [later.md](later.md). Forking (D-15) and long tool calls (D-16) are
+a go and have rows in TASKS.md; the other three are a no-go for now, each with a
+trigger for coming back to it. Sections 6 and 17 above name D-14 for
+snapshots and compaction; later.md section 4 refuses snapshots and defers the rest.
+
+## 29. Changes made by D-13
 
 Row D-13: "`mcp` feature, native only: MCP tools through `rig-rmcp`, recorded and
 replayed like any other tool call". Done when: "A run that calls an MCP tool resumes
