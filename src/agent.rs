@@ -1,14 +1,16 @@
 //! [`DurableAgent`]: a Rig agent whose runs are recorded in an event log before each step
-//! takes effect (design note, sections 2.5, 6 and 11).
+//! takes effect, and resumed from it (design note, sections 2.5, 6, 11 and 14).
 
-use std::collections::BTreeSet;
+mod runs;
+
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::task::Poll;
 
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::{Stream, StreamExt};
 use rig_agent::Agent;
+use rig_agent::handlers::ModelHandle;
 use rig_agent::run::{AgentRun, PromptResponse, RunSpec};
 use rig_core::completion::Message;
 use rig_core::effect::{EffectFamily, HandlerKey};
@@ -16,12 +18,16 @@ use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::ToolContext;
 use rig_core::wasm_compat::WasmCompatSend;
 
+use self::runs::{Busy, Runs};
 use crate::clock::{Clock, SystemClock};
-use crate::driver::{CommitError, Log, Take, Writer};
-use crate::error::{BuildError, RunError};
-use crate::event::{Event, RunOptions, RunStarted, Versions};
+use crate::driver::open::{
+    Found, check_formats, classify, close_open, decode, end_unreplayed, restarts_in_a_row,
+};
+use crate::driver::{CommitError, Log, Take, Waited, Watch, Writer, append};
+use crate::error::{BuildError, RunError, failure};
+use crate::event::{Event, FailureKind, RunOptions, RunResumed, RunStarted, Versions, kind};
 use crate::id::{RunId, Seq};
-use crate::storage::{Acquired, Lease, Storage};
+use crate::storage::{Acquired, Lease, Storage, StoredEvent};
 
 /// How a [`DurableAgent`] takes leases and what it records in each new run.
 #[derive(Clone)]
@@ -35,6 +41,11 @@ pub struct DurableOptions {
     pub reclaim_own_leases: bool,
     /// How long a lease lasts before a waiting worker may take the run over.
     pub lease_ttl_ms: u64,
+    /// How long a running tool call may go on after [`DurableAgent::suspend`] before it
+    /// is dropped. Not recorded: it is the host's policy. Until leases are renewed
+    /// while a run is driven, keep it below `lease_ttl_ms`, or a waiting worker may
+    /// take the run over meanwhile; this worker is then fenced and writes nothing more.
+    pub suspend_grace_ms: u64,
     /// The time and timers.
     pub clock: Arc<dyn Clock>,
     /// Copied into each new run's `RunStarted`. A run keeps the options it started
@@ -43,13 +54,14 @@ pub struct DurableOptions {
 }
 
 impl Default for DurableOptions {
-    /// A fresh owner id, leases of 30 s, the [`SystemClock`] and the default
-    /// [`RunOptions`].
+    /// A fresh owner id, leases of 30 s, a suspend grace of 5 s, the [`SystemClock`]
+    /// and the default [`RunOptions`].
     fn default() -> Self {
         Self {
             owner: None,
             reclaim_own_leases: false,
             lease_ttl_ms: 30_000,
+            suspend_grace_ms: 5_000,
             clock: Arc::new(SystemClock),
             run: RunOptions::default(),
         }
@@ -62,6 +74,7 @@ impl fmt::Debug for DurableOptions {
             .field("owner", &self.owner)
             .field("reclaim_own_leases", &self.reclaim_own_leases)
             .field("lease_ttl_ms", &self.lease_ttl_ms)
+            .field("suspend_grace_ms", &self.suspend_grace_ms)
             .field("run", &self.run)
             .finish_non_exhaustive()
     }
@@ -98,10 +111,12 @@ impl RunInput {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Progress {
-    /// The steps replayed from the log, up to and including `through`. First, unless
-    /// the run is refused before it is opened; [`Seq::ZERO`] for a new run.
+    /// The events already in the log when the take began, up to and including
+    /// `through`: read them from the storage to show the run so far. First, unless the
+    /// run is refused before it is opened; [`Seq::ZERO`] for a new run. The take's own
+    /// events, its `RunResumed` first, follow as [`Progress::Committed`].
     Replayed {
-        /// The last event read from the log.
+        /// The last event in the log when the take began.
         through: Seq,
     },
     /// An item of a model's streamed reply, not recorded, forwarded as Rig's streaming
@@ -125,7 +140,8 @@ pub enum Progress {
 
 /// A Rig agent whose runs are durable: each prompt, model call and tool call is appended
 /// to the run's event log in `S` before it takes effect, and each outcome before it is
-/// used.
+/// used. A run stopped by a crash, a dropped future or [`suspend`](Self::suspend) is
+/// continued from its log by [`resume`](Self::resume).
 ///
 /// The agent may have no `AgentHook`s and no dynamic context ([`DurableAgent::new`]
 /// refuses them), and its conversation memory is ignored: pass the history in
@@ -138,7 +154,7 @@ pub struct DurableAgent<S> {
     options: DurableOptions,
     owner: String,
     reclaim: bool,
-    busy: Mutex<BTreeSet<RunId>>,
+    runs: Runs,
 }
 
 impl<S> fmt::Debug for DurableAgent<S> {
@@ -148,6 +164,37 @@ impl<S> fmt::Debug for DurableAgent<S> {
             .field("options", &self.options)
             .finish_non_exhaustive()
     }
+}
+
+/// How a take begins.
+pub(crate) enum Begin {
+    /// `start` or `stream`: a new run with this input and spec, or the run of the id if
+    /// it was started with the same input. Boxed: both are large.
+    Start {
+        input: Box<RunInput>,
+        spec: Box<RunSpec>,
+    },
+    /// `resume` or `resume_stream`: the run of the id.
+    Resume,
+}
+
+impl Begin {
+    fn input(&self) -> Option<&RunInput> {
+        match self {
+            Begin::Start { input, .. } => Some(input.as_ref()),
+            Begin::Resume => None,
+        }
+    }
+}
+
+/// What the log says before a take.
+enum Look {
+    /// The run is finished: this is the answer. Boxed: it is large.
+    Done(Box<Result<PromptResponse, RunError>>),
+    /// No event yet: a new run, with the agent's model.
+    New(ModelHandle),
+    /// An open run, with its `RunStarted`, and the agent's model, which is the run's.
+    Open(ModelHandle, Box<RunStarted>),
 }
 
 impl<S: Storage> DurableAgent<S> {
@@ -188,7 +235,7 @@ impl<S: Storage> DurableAgent<S> {
             options,
             owner,
             reclaim,
-            busy: Mutex::new(BTreeSet::new()),
+            runs: Runs::default(),
         })
     }
 
@@ -200,8 +247,11 @@ impl<S: Storage> DurableAgent<S> {
     /// from there. `context` is the tool context every tool call runs with, beside its
     /// [`IdempotencyKey`](crate::IdempotencyKey); it is never recorded.
     ///
-    /// An id whose log has any event is refused with [`RunError::RunIdReused`], without
-    /// taking its lease. (Resuming such a run comes with D-06.)
+    /// When the id's log already holds a run started with the same prompt and history,
+    /// compared as JSON, that run is resumed as by [`resume`](Self::resume), or its
+    /// recorded outcome returned if it finished: a retried `start` finds its run. A run
+    /// with another input is refused with [`RunError::RunIdReused`]. The log is read
+    /// before the lease is taken, so a refusal or a finished run takes no lease.
     pub async fn start(
         &self,
         id: RunId,
@@ -225,6 +275,164 @@ impl<S: Storage> DurableAgent<S> {
         self.stream_new(id, input, context, self.agent.run_spec())
     }
 
+    /// Continues run `id` from its log and drives it to its end, with its model calls
+    /// not streamed (design note, section 6).
+    ///
+    /// The steps in the log are replayed into Rig's machine without being run again:
+    /// recorded answers and results are fed back as they were. Then the run goes on
+    /// live. A model call the run stopped during is sent again with its recorded
+    /// request. A tool call it stopped during is answered "interrupted, may or may not
+    /// have taken effect" and never run again, unless its tool was declared safe to run
+    /// again, which then runs again with the same idempotency key (section 7).
+    ///
+    /// A finished run returns its recorded outcome; its `PromptResponse` reports 0
+    /// `output_tool_calls`, which is not recorded. An id with no event is
+    /// [`RunError::NotFound`].
+    ///
+    /// The take is refused, writing nothing, when an event's log format is newer than
+    /// this build's ([`RunError::LogTooNew`]) or the agent's model is not the run's
+    /// ([`RunError::ModelChanged`]). Otherwise it first appends `RunResumed`. A run
+    /// resumed `restart_limit` times in a row with no committed outcome between ends
+    /// with [`FailureKind::RestartLimit`](crate::FailureKind::RestartLimit); a resume
+    /// after [`suspend`](Self::suspend) is not counted. A log that does not match what
+    /// the machine does is [`RunError::Divergence`], or [`RunError::Incompatible`] when
+    /// another version wrote it; the run stays open, and the host may abandon it.
+    ///
+    /// While another worker holds the run's lease, this waits on the clock until the
+    /// lease expires or is released.
+    pub async fn resume(
+        &self,
+        id: &RunId,
+        context: ToolContext,
+    ) -> Result<PromptResponse, RunError> {
+        self.drive(id.clone(), Begin::Resume, context, None).await
+    }
+
+    /// [`resume`](Self::resume) with the live model calls streamed, as
+    /// [`stream`](Self::stream) streams them. The steps replayed from the log are not
+    /// streamed: [`Progress::Replayed`] comes first and names the last event already in
+    /// the log.
+    pub fn resume_stream(
+        &self,
+        id: RunId,
+        context: ToolContext,
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+        self.stream_drive(id, Begin::Resume, context)
+    }
+
+    /// Stops run `id`, driven by this value, cleanly (design note, section 14), and
+    /// returns once its take has ended and released the lease. The take returns
+    /// [`RunError::Suspended`]. A resume after a suspend is not counted as a restart.
+    ///
+    /// The take stops before its next model or tool call. A running model call is
+    /// dropped, closed with `ModelCallInterrupted`, and sent again on resume; a backoff
+    /// or a wait for the lease ends at once. A running tool call may finish within
+    /// [`DurableOptions::suspend_grace_ms`], and its result is recorded; past the grace
+    /// it is dropped and nothing more is written, so the stop counts as a crash at that
+    /// point. `RunSuspended` is appended last, with the close of a model call in its
+    /// transaction. A safe tool call that a resume runs again is not stopped before it
+    /// starts: it continues the call that was interrupted. Steps replayed from the log
+    /// are never interrupted.
+    ///
+    /// `Ok(())` and nothing written when this value is not driving the run, also when
+    /// its take has not begun yet. A new run suspended before its `RunStarted` writes
+    /// nothing. A run that reaches its end first finishes. When the append of
+    /// `RunSuspended` fails, the take returns that error and this still returns
+    /// `Ok(())`. The take must be polled to stop: if its future is neither polled nor
+    /// dropped, this never returns.
+    pub async fn suspend(&self, id: &RunId) -> Result<(), RunError> {
+        if let Some(ended) = self.runs.suspend(id) {
+            // Cancelled when the take's guard drops, which is how it signals its end.
+            let _ = ended.await;
+        }
+        Ok(())
+    }
+
+    /// Ends run `id`, which cannot go on, with `RunFinished { Err(Abandoned) }` and
+    /// `reason` as its message, after the close of an open call, in one transaction.
+    ///
+    /// The run is not replayed, so this works on a run refused as
+    /// [`RunError::Incompatible`] or [`RunError::Divergence`]; the summary then has no
+    /// token counts. An open call whose stored intent does not parse is left without a
+    /// close, and `RunFinished` is written alone. It takes the run's lease, waiting
+    /// while another worker holds it, and writes no `RunResumed`; a
+    /// [`suspend`](Self::suspend) of `id` during that wait ends it, and this returns
+    /// [`RunError::Suspended`] and writes nothing. `Ok(())` for a run that has finished,
+    /// whatever its outcome, also when it finished while this waited for the lease, so
+    /// a retried abandon is harmless; [`RunError::NotFound`] for an id with no event;
+    /// [`RunError::Busy`] while this value drives the run (suspend it first);
+    /// [`RunError::LogTooNew`] for a log this build cannot read, which is left untouched.
+    pub async fn abandon(&self, id: &RunId, reason: impl Into<String>) -> Result<(), RunError> {
+        let reason = reason.into();
+        let busy = self.runs.enter(id)?;
+        let watch = self.watch(&busy);
+        let raw = self.storage.load(id, Seq::ZERO).await?;
+        if !abandonable(&raw)? {
+            return Ok(());
+        }
+        let lease = self.acquire(id, &watch).await?;
+        let result = async {
+            // Again under the lease: the run may have finished meanwhile.
+            let raw = self.storage.load(id, Seq::ZERO).await?;
+            if !abandonable(&raw)? {
+                return Ok(());
+            }
+            end_unreplayed(
+                &self.storage,
+                &*self.options.clock,
+                id,
+                &lease.fence,
+                raw.last().map_or(Seq::ZERO, |event| event.seq),
+                close_open(&raw),
+                failure(FailureKind::Abandoned, reason),
+                None,
+            )
+            .await
+        }
+        .await;
+        // On every return path; a release that fails leaves the lease to expire.
+        let _ = self.storage.release(&lease).await;
+        result
+    }
+
+    /// Deletes a finished run's events. Refuses a run without `RunFinished`; `Ok` for an
+    /// unknown run. The lease row stays, so a deleted id started again goes on with the
+    /// next epoch (design note, section 12).
+    pub async fn delete(&self, id: &RunId) -> Result<(), RunError> {
+        Ok(self.storage.delete(id).await?)
+    }
+
+    /// The runs without `RunFinished`, for the host to resume at start-up.
+    pub async fn open_runs(&self) -> Result<Vec<RunId>, RunError> {
+        Ok(self.storage.open_runs().await?)
+    }
+
+    /// The wrapped agent.
+    pub fn agent(&self) -> &Agent {
+        &self.agent
+    }
+
+    /// The storage.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// [`start`](Self::start) with `spec` recorded as the run's spec, if it is new.
+    /// `start` and `stream` pass the agent's; tests pass specs `AgentBuilder` cannot
+    /// make.
+    pub(crate) async fn drive_new(
+        &self,
+        id: RunId,
+        input: RunInput,
+        context: ToolContext,
+        spec: RunSpec,
+        progress: Option<UnboundedSender<Progress>>,
+    ) -> Result<PromptResponse, RunError> {
+        let (input, spec) = (Box::new(input), Box::new(spec));
+        self.drive(id, Begin::Start { input, spec }, context, progress)
+            .await
+    }
+
     /// [`stream`](Self::stream) with `spec` recorded as the run's spec, as
     /// [`drive_new`](Self::drive_new).
     pub(crate) fn stream_new(
@@ -234,14 +442,19 @@ impl<S: Storage> DurableAgent<S> {
         context: ToolContext,
         spec: RunSpec,
     ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
+        let (input, spec) = (Box::new(input), Box::new(spec));
+        self.stream_drive(id, Begin::Start { input, spec }, context)
+    }
+
+    /// A take as a stream of its progress, ending with [`Progress::Done`] or the error.
+    fn stream_drive(
+        &self,
+        id: RunId,
+        begin: Begin,
+        context: ToolContext,
+    ) -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend + '_ {
         let (sender, mut receiver) = mpsc::unbounded();
-        let mut drive = Some(Box::pin(self.drive_new(
-            id,
-            input,
-            context,
-            spec,
-            Some(sender),
-        )));
+        let mut drive = Some(Box::pin(self.drive(id, begin, context, Some(sender))));
         let mut result = None;
         let mut closed = false;
         let mut done = false;
@@ -279,77 +492,124 @@ impl<S: Storage> DurableAgent<S> {
         })
     }
 
-    /// Deletes a finished run's events. Refuses a run without `RunFinished`; `Ok` for an
-    /// unknown run. The lease row stays, so a deleted id started again goes on with the
-    /// next epoch (design note, section 12).
-    pub async fn delete(&self, id: &RunId) -> Result<(), RunError> {
-        Ok(self.storage.delete(id).await?)
-    }
-
-    /// The runs without `RunFinished`.
-    pub async fn open_runs(&self) -> Result<Vec<RunId>, RunError> {
-        Ok(self.storage.open_runs().await?)
-    }
-
-    /// The wrapped agent.
-    pub fn agent(&self) -> &Agent {
-        &self.agent
-    }
-
-    /// The storage.
-    pub fn storage(&self) -> &S {
-        &self.storage
-    }
-
-    /// Starts run `id` with `spec` recorded as its spec. `start` and `stream` pass the
-    /// agent's; tests pass specs `AgentBuilder` cannot make.
-    pub(crate) async fn drive_new(
+    /// One take of run `id`, new or resumed (design note, section 6): the busy set, a
+    /// look at the log without the lease, the lease, a second look under it, and the
+    /// steps. The lease is released on every return path, and the busy guard dropped
+    /// after it.
+    async fn drive(
         &self,
         id: RunId,
-        input: RunInput,
+        begin: Begin,
         context: ToolContext,
-        spec: RunSpec,
         progress: Option<UnboundedSender<Progress>>,
     ) -> Result<PromptResponse, RunError> {
-        let _busy = Busy::enter(&self.busy, &id)?;
-        let model = self
-            .agent
+        let busy = self.runs.enter(&id)?;
+        let watch = self.watch(&busy);
+        // Look before taking the lease: taking it raises the epoch, which would fence a
+        // worker driving the run (design note, section 11), and neither a refused nor a
+        // finished run needs it.
+        let raw = self.storage.load(&id, Seq::ZERO).await?;
+        if let Look::Done(result) = self.look(&raw, &begin, progress.as_ref())? {
+            return *result;
+        }
+        let lease = self.acquire(&id, &watch).await?;
+        let result = self.take(&lease, begin, context, watch, progress).await;
+        // On every return path; a release that fails leaves the lease to expire.
+        let _ = self.storage.release(&lease).await;
+        drop(busy);
+        result
+    }
+
+    /// What the log says before a take: a finished run's outcome, which is sent after
+    /// [`Progress::Replayed`]; a refusal; or the agent's model to go on with, which
+    /// must be the run's.
+    fn look(
+        &self,
+        raw: &[StoredEvent],
+        begin: &Begin,
+        progress: Option<&UnboundedSender<Progress>>,
+    ) -> Result<Look, RunError> {
+        match classify(raw, begin.input())? {
+            Found::Empty => match begin {
+                Begin::Resume => Err(RunError::NotFound),
+                Begin::Start { .. } => Ok(Look::New(self.model()?)),
+            },
+            Found::Finished(outcome) => {
+                if let Some(progress) = progress {
+                    let through = raw.last().map_or(Seq::ZERO, |event| event.seq);
+                    let _ = progress.unbounded_send(Progress::Replayed { through });
+                }
+                Ok(Look::Done(Box::new((*outcome).map_err(RunError::Failed))))
+            }
+            Found::Open(started) => {
+                let model = self.model()?;
+                let current = model.label();
+                if current != started.model {
+                    return Err(RunError::ModelChanged {
+                        recorded: started.model.clone(),
+                        current,
+                    });
+                }
+                Ok(Look::Open(model, started))
+            }
+        }
+    }
+
+    /// The agent's model, bound in its handler table.
+    fn model(&self) -> Result<ModelHandle, RunError> {
+        self.agent
             .handlers()
             .bind(self.agent.model_key())
-            .map_err(|report| RunError::ModelUnavailable(Box::new(report)))?;
-        // Look before taking the lease: taking it raises the epoch and would fence a
-        // worker driving the run (design note, section 11).
-        if !self.storage.load(&id, Seq::ZERO).await?.is_empty() {
-            return Err(RunError::RunIdReused);
-        }
-        let lease = self.acquire(&id).await?;
+            .map_err(|report| RunError::ModelUnavailable(Box::new(report)))
+    }
+
+    /// The take under its lease: the log read again, then a new run or a resume.
+    async fn take(
+        &self,
+        lease: &Lease,
+        begin: Begin,
+        context: ToolContext,
+        watch: Watch,
+        progress: Option<UnboundedSender<Progress>>,
+    ) -> Result<PromptResponse, RunError> {
+        let raw = self.storage.load(&lease.run, Seq::ZERO).await?;
         let writer = Writer {
             storage: &self.storage,
             clock: &*self.options.clock,
-            run: id,
+            run: lease.run.clone(),
             fence: lease.fence.clone(),
             log: Log::default(),
             progress,
         };
-        let result = self.open_new(writer, input, context, spec, model).await;
-        // On every return path; a release that fails leaves the lease to expire.
-        let _ = self.storage.release(&lease).await;
-        result
+        match (self.look(&raw, &begin, writer.progress.as_ref())?, begin) {
+            (Look::Done(result), _) => *result,
+            (Look::New(model), Begin::Start { input, spec }) => {
+                self.open_new(writer, *input, *spec, model, context, watch)
+                    .await
+            }
+            (Look::Open(model, started), _) => {
+                self.resume_leased(writer, raw, *started, model, context, watch)
+                    .await
+            }
+            (Look::New(_), Begin::Resume) => Err(RunError::NotFound),
+        }
     }
 
-    /// Records `RunStarted` and drives the run, under the lease `writer` holds.
+    /// Records `RunStarted` and drives the new run, under the lease `writer` holds.
     async fn open_new(
         &self,
         mut writer: Writer<'_, S>,
         input: RunInput,
-        context: ToolContext,
         spec: RunSpec,
-        model: rig_agent::handlers::ModelHandle,
+        model: ModelHandle,
+        context: ToolContext,
+        watch: Watch,
     ) -> Result<PromptResponse, RunError> {
-        if !self.storage.load(&writer.run, Seq::ZERO).await?.is_empty() {
-            return Err(RunError::RunIdReused);
-        }
         writer.send(Progress::Replayed { through: Seq::ZERO });
+        // Suspended before it began: the run is not started.
+        if watch.suspending() {
+            return Err(RunError::Suspended);
+        }
         let started = Event::RunStarted(RunStarted {
             prompt: input.prompt,
             history: input.history,
@@ -359,15 +619,92 @@ impl<S: Storage> DurableAgent<S> {
             versions: Versions::current(),
         });
         // A run whose first event cannot be recorded is not started: nothing is written.
-        if let Err(CommitError::Unrecordable { error, .. } | CommitError::Host(error)) =
-            writer.commit(vec![started]).await
-        {
-            return Err(error);
-        }
+        writer
+            .commit(vec![started])
+            .await
+            .map_err(CommitError::into_error)?;
         let started = writer.log.run_started().cloned().ok_or_else(|| {
             RunError::Internal("the committed `RunStarted` is not in the log".into())
         })?;
-        // The machine is built from the run's own record, as on every resume.
+        self.steps(writer, started, model, context, watch).await
+    }
+
+    /// Resumes an open run under the lease (design note, section 6). The format and
+    /// model checks are done; nothing is written before `RunResumed`.
+    async fn resume_leased(
+        &self,
+        mut writer: Writer<'_, S>,
+        raw: Vec<StoredEvent>,
+        started: RunStarted,
+        model: ModelHandle,
+        context: ToolContext,
+        watch: Watch,
+    ) -> Result<PromptResponse, RunError> {
+        let through = raw.last().map_or(Seq::ZERO, |event| event.seq);
+        writer.send(Progress::Replayed { through });
+        if watch.suspending() {
+            return Err(RunError::Suspended);
+        }
+        let resumed = append(
+            writer.storage,
+            writer.clock,
+            &writer.run,
+            &writer.fence,
+            through,
+            vec![Event::RunResumed(RunResumed {
+                owner: writer.fence.owner.clone(),
+                epoch: writer.fence.epoch,
+            })],
+            writer.progress.as_ref(),
+        )
+        .await
+        .map_err(CommitError::into_error)?;
+        // Counted from the stored kinds, before anything else is decoded, so that a
+        // crash while decoding counts too. The run then ends without a replay, which
+        // also ends a log that would not decode or replay.
+        let kinds = raw
+            .iter()
+            .map(|event| event.kind.as_str())
+            .chain([kind::RUN_RESUMED]);
+        let restarts = restarts_in_a_row(kinds);
+        if restarts >= started.options.restart_limit {
+            let failure = failure(
+                FailureKind::RestartLimit,
+                format!("the run was resumed {restarts} times in a row without progress"),
+            );
+            let after = resumed.last().map_or(through, |(seq, _)| *seq);
+            end_unreplayed(
+                writer.storage,
+                writer.clock,
+                &writer.run,
+                &writer.fence,
+                after,
+                close_open(&raw),
+                failure.clone(),
+                writer.progress.as_ref(),
+            )
+            .await?;
+            return Err(RunError::Failed(failure));
+        }
+        let versions = Some(started.versions.clone());
+        let mut events = decode(&raw).map_err(|error| error.written_by(versions.as_ref()))?;
+        events.extend(resumed);
+        writer.log = Log::replay(events).map_err(|error| error.written_by(versions.as_ref()))?;
+        self.steps(writer, started, model, context, watch)
+            .await
+            .map_err(|error| error.written_by(versions.as_ref()))
+    }
+
+    /// Builds the machine from the run's own `RunStarted`, as on every take, and runs
+    /// the steps to the run's end.
+    async fn steps(
+        &self,
+        writer: Writer<'_, S>,
+        started: RunStarted,
+        model: ModelHandle,
+        context: ToolContext,
+        watch: Watch,
+    ) -> Result<PromptResponse, RunError> {
         let history = started.history.iter().cloned().map(Arc::new).collect();
         let mut run = AgentRun::from_spec(&started.spec, started.prompt.clone(), Some(history));
         let mut take = Take {
@@ -376,13 +713,24 @@ impl<S: Storage> DurableAgent<S> {
             model,
             started,
             context,
+            watch,
         };
         let outcome = take.steps(&mut run).await;
         take.finish(&run, outcome).await
     }
 
-    /// Takes the run's lease, waiting on the clock while another owner holds it.
-    async fn acquire(&self, id: &RunId) -> Result<Lease, RunError> {
+    /// What a take of a run held by `busy` watches.
+    fn watch(&self, busy: &Busy<'_>) -> Watch {
+        Watch {
+            signal: busy.signal.clone(),
+            clock: self.options.clock.clone(),
+            grace_ms: self.options.suspend_grace_ms,
+        }
+    }
+
+    /// Takes the run's lease, waiting on the clock while another owner holds it. A
+    /// `suspend` ends the wait.
+    async fn acquire(&self, id: &RunId, watch: &Watch) -> Result<Lease, RunError> {
         loop {
             let now = self.options.clock.now_ms();
             match self
@@ -398,42 +746,27 @@ impl<S: Storage> DurableAgent<S> {
             {
                 Acquired::Taken(lease) => return Ok(lease),
                 Acquired::Held { expires_at_ms, .. } => {
-                    self.options
+                    let wait = self
+                        .options
                         .clock
-                        .sleep(expires_at_ms.saturating_sub(now).max(1))
-                        .await;
+                        .sleep(expires_at_ms.saturating_sub(now).max(1));
+                    if let Waited::Suspended = watch.run(wait, false).await {
+                        return Err(RunError::Suspended);
+                    }
                 }
             }
         }
     }
 }
 
-/// A run in the busy set of a [`DurableAgent`], until dropped.
-struct Busy<'a> {
-    set: &'a Mutex<BTreeSet<RunId>>,
-    id: RunId,
-}
-
-impl<'a> Busy<'a> {
-    fn enter(set: &'a Mutex<BTreeSet<RunId>>, id: &RunId) -> Result<Self, RunError> {
-        if !lock(set).insert(id.clone()) {
-            return Err(RunError::Busy);
-        }
-        Ok(Self {
-            set,
-            id: id.clone(),
-        })
-    }
-}
-
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        lock(self.set).remove(&self.id);
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// Whether `abandon` has a run to end: `NotFound` for no event, `LogTooNew` for a log
+/// this build cannot read, `false` for a finished run.
+fn abandonable(raw: &[StoredEvent]) -> Result<bool, RunError> {
+    let Some(last) = raw.last() else {
+        return Err(RunError::NotFound);
+    };
+    check_formats(raw)?;
+    Ok(last.kind != kind::RUN_FINISHED)
 }
 
 #[cfg(test)]

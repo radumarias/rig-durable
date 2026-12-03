@@ -186,6 +186,7 @@ pub struct DurableOptions {
     pub owner: Option<String>,    // lease owner id; None: a fresh id per process (section 11)
     pub reclaim_own_leases: bool, // only with a stable `owner`; default false (section 11)
     pub lease_ttl_ms: u64,        // default 30_000
+    pub suspend_grace_ms: u64,    // default 5_000; how long a running tool may go on after suspend
     pub clock: Arc<dyn Clock>,    // default: rig_core::now_ms and wasm_compat::sleep
     pub run: RunOptions,          // copied into each new run's RunStarted (section 4)
 }
@@ -210,11 +211,15 @@ impl<S: Storage> DurableAgent<S> {
     /// each event as it is committed.
     pub fn stream(&self, id: RunId, input: RunInput, context: ToolContext)
         -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend;
-    /// Stops a run being driven in this process, cleanly (section 14).
+    /// `resume` streamed as `stream` is (added by D-06, section 25): a host that resumes
+    /// the runs `open_runs` lists has no input to pass to `stream`.
+    pub fn resume_stream(&self, id: RunId, context: ToolContext)
+        -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend;
+    /// Stops a run being driven by this value, cleanly (section 14).
     pub async fn suspend(&self, id: &RunId) -> Result<(), RunError>;
     /// Ends a run that cannot go on: appends `RunFinished` with `Abandoned`. Refuses a
     /// run this build cannot read (`LogTooNew`), whose log stays untouched.
-    pub async fn abandon(&self, id: &RunId, reason: String) -> Result<(), RunError>;
+    pub async fn abandon(&self, id: &RunId, reason: impl Into<String>) -> Result<(), RunError>;
     /// Deletes a finished run's events (section 12).
     pub async fn delete(&self, id: &RunId) -> Result<(), RunError>;
     /// Runs without `RunFinished`, for the host to resume at start-up.
@@ -462,8 +467,10 @@ which ends the run before the model call has an outcome; `finish` then closes th
 `next_step()` happens in memory and may happen before the previous outcome is durable,
 as long as nothing is sent or shown. v0 appends one event per transaction, except where
 this note pairs two: the close of an interrupted attempt with the next attempt's intent,
-and a fatal outcome with `RunFinished`. A later optimisation may commit an outcome and
-the next intent together too.
+a missing tool's intent with its "unavailable" answer (section 7), a fatal outcome with
+`RunFinished`, the close of an open call with `RunFinished` (section 6), and the close of
+a model call that `suspend` dropped with `RunSuspended` (section 14). A later
+optimisation may commit an outcome and the next intent together too.
 
 **Reads made to build a request** are not effects either: `Agent::tool_definitions`,
 and the retrieval it runs for retrieved tools, change nothing, and what they returned is
@@ -1453,8 +1460,8 @@ step it records. Resuming is D-06's and D-07's.
   | Row | Gets |
   |---|---|
   | D-05 | `new` with its refusals; `start` and `stream` of a new id; `delete`; `open_runs`; the busy set; lease acquire (waiting out a held lease) and release on every return path; the live model step, unary and streamed, with `model_retry`; the live tool step with the replay class, the idempotency key, the "unavailable" answer and Rig's dispatch-error table; `finish`, which closes an open intent in the transaction of `RunFinished` |
-  | D-06 | `resume`, `suspend`, `abandon`; `start` and `stream` of a used id; the format, model and restart checks; the replay branch of the model step; divergence; a real `Progress::Replayed { through }`; the kill tests |
-  | D-07 | The replay branch of the tool step (the open-intent table of section 7); lease renewal beside each step; the exactly-once kill tests and the second-worker test |
+  | D-06 | `resume`, `suspend`, `abandon`; `start` and `stream` of a used id; the format, model and restart checks; the replay branch of the model step; divergence; a real `Progress::Replayed { through }`; the kill tests; and, moved from D-07 by D-06 (section 25), the replay branch of the tool step (the open-intent table of section 7) |
+  | D-07 | Lease renewal beside each step; the kill tests with a second worker, which takes a run over, and the second-worker test |
 
 - **The public API as built.** `Clock` and `SystemClock` (`rig_core::now_ms` and
   `wasm_compat::sleep`). `DurableOptions`, `Clone`, whose `Default` is no owner, no
@@ -1628,3 +1635,255 @@ The advisor then reviewed the diff and found nothing blocking. Its further point
 Left for D-11: the `'_` borrow of `stream`, which keeps a host from moving it to another
 task, and the public fields of `DurableOptions` and `RunInput`, which have no
 `#[non_exhaustive]`.
+
+## 25. Changes made by D-06
+
+D-06 continues a run from its log (sections 6, 7, 11, 13, 14 and 15): `resume` and
+`resume_stream`, `start` and `stream` of a used id, `suspend` and `abandon`. A take
+replays the log through the steps a live run uses and then goes on live. The row's check
+is `tests/kill.rs`.
+
+- **The split, changed.** D-06 also built the replay branch of the tool step, the
+  open-intent table of section 7, which section 24 gave to D-07: a resume that cannot
+  close an open tool call does not resume, and the row's "Done when" needs it. Section
+  24's table, the D-06 and D-07 rows of TASKS.md and their issues change with it. D-07
+  keeps lease renewal and the tests in which a second worker takes a run over.
+- **The public API as built.**
+
+  | Item | Behaviour |
+  |---|---|
+  | `start`, `stream` | An empty log: a new run, as in D-05. A log whose `RunStarted` holds the same prompt and history: the open run is resumed, or the finished one's recorded outcome returned. Another input: `RunIdReused`. The input is compared as canonical JSON with the stored body's `prompt` and `history` fields, not through Rig types, so a finished run of another Rig version can still say whether the input is the same |
+  | `resume`, `resume_stream` | Continue an open run; a finished run returns its recorded outcome; no event: `NotFound`. `resume_stream` is new (2.5 amended): a host that resumes what `open_runs` lists has no input to pass to `stream` |
+  | `suspend(id)` | Stops a take this value drives, and returns once the take has ended and released its lease. `Ok(())`, with nothing written, when this value does not drive the run |
+  | `abandon(id, reason)` | `RunFinished { Err(Abandoned) }`, after the close of an open call, in one transaction, under the lease |
+
+  `RunError` gains `NotFound`, `Suspended`, `Divergence { seq, expected, found }`,
+  `Incompatible { written_by: Versions, cause: Box<RunError> }`, `LogTooNew { seq,
+  format }` and `ModelChanged { recorded, current }`; `RunIdReused` now means another
+  input. `DurableOptions::suspend_grace_ms`, 5 s by default, is the host's policy and is
+  not recorded. `Progress::Replayed { through }` names the last event in the log when the
+  take began, and the take's own `RunResumed` follows as `Committed`. A finished run
+  streams `Replayed`, then `Done`.
+- **One take, new or resumed.** The four calls share one `drive`: enter the busy map
+  (`Busy`); load the log and look at it without the lease; take the lease, waiting on
+  the clock while another worker holds it; load and look again under the lease, since
+  the log may have moved meanwhile; then a new run or `resume_leased`. The lease is
+  released on every return path, and the busy entry dropped after it. The look checks
+  every event's format (`LogTooNew`), decodes `RunStarted` and binds the agent's model
+  (`ModelUnavailable`, `ModelChanged`), and of a finished run decodes `RunFinished`
+  only. Looking before the lease means that a refusal or a finished run takes no lease,
+  raises no epoch and does not first wait out another worker's lease.
+- **`resume_leased`**, in section 6's order: `Replayed`; a `suspend` already called
+  returns `Suspended`, with nothing written; `RunResumed`; the restarts in a row, counted
+  from the stored kinds, and at `restart_limit` the run's end without a replay; the
+  decode of every event and the grammar check; the machine from `RunStarted`; the
+  steps; `finish`. The end at the restart limit comes before the decode and the grammar
+  check, so it also ends a log that does not decode or is damaged. It closes the open
+  call from a lenient decode of the intent's `turn`, `index`, `attempt` and `name`, with
+  no Rig type, as `abandon` does; an intent whose row does not yield even these is left
+  without a close, and `RunFinished` is written alone, so a damaged row cannot keep the
+  run from ending. Its summary has no token counts (`RunSummary` says so). `restart_limit: 2` therefore allows one retry: the second resume in a row ends
+  the run (`RunOptions` says so).
+- **`Incompatible`.** A `Decode` error or a `Divergence` of a run whose
+  `RunStarted.versions` are not this build's is returned as `Incompatible`, with the
+  versions and the cause. An unreadable `RunStarted` is reported so when its `versions`
+  field alone reads back. A log of another version that replays goes on.
+- **Replay is the live code path.** D-05's steps read their state from the `Log`; D-06
+  fills it from storage and adds a read cursor. Entering a step skips `RunResumed` and
+  `RunSuspended`, and an exhausted log means live. Otherwise the event at the cursor
+  must be the step's first intent, else `Divergence`: `ModelCallStarted { turn,
+  attempt: 1 }`, or `ToolCallStarted { turn, index, attempt: 1 }` with the call's name
+  and its arguments equal as canonical JSON. A step claims its events by kind and key:
+  a model step the model events of its turn, a tool step the tool events of its turn
+  and index. A turn's tool calls carry the model call's turn, so a claim by turn alone
+  would take them. `Writer::commit` refuses while a recorded event other than
+  `RunResumed` or `RunSuspended` is unread, with a `Divergence` that `finish` cannot
+  turn into a failure of the run. That one check also makes events left over after
+  `Done` a divergence. Queries scan the current step's events only, and a turn's request
+  is found through a map, so a take is linear in its log (section 24's R6). The open
+  call that `finish` closes is looked for among the events read.
+- **The grammar** is checked once, when the log is decoded. A broken rule is a
+  `Divergence` at the first event that breaks it, whose `expected` begins "log
+  grammar:". Seqs from 1 with no gap; `RunStarted` first and only there; no
+  `RunFinished`; `RunResumed` anywhere, `RunSuspended` only while no call is open; every
+  model call to `RunStarted.model`; attempt 1 of a model call carries its request and
+  follows the answered model call of an earlier turn; a later attempt follows a failed
+  or interrupted one of its turn, with no request and no tool call of the turn between;
+  each close closes the open attempt; a tool call follows its turn's answered model
+  call, in index order; a later tool attempt repeats attempt 1's name, arguments, call
+  id and class, in the transaction of the `ToolCallInterrupted { answer: None }` before
+  it; no `Fatal` outcome.
+- **The model step** (section 6). With recorded events, the history check comes first
+  (section 24's R3): attempt 1's `chat_history`, after a system preamble that is present
+  exactly when it has `history.len() + 2` messages, must be the machine's history and
+  then its prompt, as canonical JSON. Then, by the last attempt: answered, the answer is
+  applied and nothing is sent; failed, the recorded `model_retry` decides, as in D-05;
+  interrupted by `suspend`, attempt `n + 1` runs at once; open, its
+  `ModelCallInterrupted` and attempt `n + 1`'s intent go in one append, and attempt 1's
+  request is sent.
+- **The tool step** (section 7). By the last attempt: returned, or interrupted with an
+  answer, the result is fed back and nothing runs; open and `Unsafe`,
+  `ToolCallInterrupted { Some(interrupted) }`, which the model is told; open and `Safe`
+  with the tool in the turn's catalog, `ToolCallInterrupted { None }` and attempt
+  `n + 1`'s intent in one append, then the call with the same key; open and `Safe` with
+  the tool gone, `ToolCallInterrupted { Some(unavailable) }`. The attempt reaches
+  `live_tool_call` and the fatal outcome (section 24's R4).
+- **Suspend** (section 14). The busy map's entry for a run holds a signal (an
+  `AtomicBool` and an `AtomicWaker`) and the `suspend` calls waiting for the take, which
+  end when the entry is dropped. Every wait of a take goes through one helper,
+  `Watch::run`, which polls the wait before the signal, so an outcome that is ready is
+  never dropped; D-07 adds renewal and `LeaseLost` there. A take sees the signal only
+  once its log is exhausted, so a replay is never cut half-way:
+
+  | Where | Written | The take returns |
+  |---|---|---|
+  | waiting for the lease, or before `RunResumed` or `RunStarted` | nothing | `Suspended` |
+  | before a new intent: a step's attempt 1, or a model attempt `n + 1`, also while attempt 1's request is prepared | `RunSuspended`, after the open attempt's `ModelCallInterrupted` if there is one, in one append | `Suspended` |
+  | in a backoff | `RunSuspended` | `Suspended` |
+  | in a model call, unary or streamed | `ModelCallInterrupted` and `RunSuspended` in one append; the call's provisional items are void | `Suspended` |
+  | in a tool call | the tool may finish within `suspend_grace_ms` on the clock; its outcome is recorded and the run suspends before the next intent. Past the grace it is dropped and nothing is written, so the stop counts as a crash there | `Suspended` |
+
+  A `Safe` call that a resume runs again is not a suspend point: it continues the call
+  that was cut off. `suspend(id).await` never returns while the take is neither polled
+  nor dropped, and has no timeout. A `suspend` before the take enters the busy map does
+  nothing. It returns after the lease is released, since the busy entry is dropped last.
+  A new run suspended before its `RunStarted` writes nothing. If the append of
+  `RunSuspended` fails, the take returns the storage error and `suspend` still returns
+  `Ok(())`. A `suspend` during `finish` loses to `RunFinished`. Until D-07 renews
+  leases, `suspend_grace_ms` should stay below `lease_ttl_ms`, as its docs say.
+- **Abandon** holds the lease, since only the lease holder appends (section 11). It
+  loads the log (`NotFound`; `LogTooNew`; `Ok(())` for a finished run), takes the lease,
+  waiting while another worker holds it, loads and looks again (the run may have
+  finished meanwhile), appends the close and `RunFinished`, and releases. It writes no
+  `RunResumed` and replays nothing, so it ends a log refused as `Divergence` or
+  `Incompatible`; an open intent whose row does not parse is not closed, and
+  `RunFinished` is written alone. It is `Busy` while this value drives the run: suspend
+  it first. A `suspend` of the run while `abandon` waits for the lease ends the wait:
+  `abandon` returns `Suspended` and writes nothing. `Ok(())` for a finished run keeps a
+  retried `abandon` harmless after an `AfterCommit` fault, and the run may then have
+  finished with its answer instead. Under D-07, a worker that renews its lease makes
+  another worker's `abandon` wait for as long as it drives the run.
+- **Known edges.**
+  - A finished run's outcome is decoded when `start` or `resume` returns it, so a
+    finished run of a Rig version that encodes `PromptResponse` differently is
+    `Incompatible` there; `StoredEvent::decode_summary` still reads its summary.
+  - A finished run's response reports 0 `output_tool_calls()` (section 24).
+  - The restart limit and `abandon` close an open `Safe` call as interrupted too: the
+    run ends, so nothing runs again.
+  - D-05's edge of a `RunFinished` committed while its caller saw an error is closed:
+    the next `start` or `resume` returns the recorded outcome.
+- **Tests.**
+  - `tests/kill.rs`, the row's check, over the world in `tests/common/world.rs`. A
+    process is a `DurableAgent` value over a storage handle that dies at its first
+    injected fault, so its lease is not released and the next process waits it out on
+    the clock. The handle yields before each call and after each append, the model's
+    reply before it opens and before each frame, a tool after its effect, and the clock
+    once per sleep, so a take can be dropped or suspended after any poll: around each
+    append, in a model call (also mid-stream), in a tool after its effect, in a backoff
+    and in a wait for the lease. The model answers from the request alone, so a request
+    sent again gets the same reply: section 8's two calls, or one call a turn over three
+    turns, then the answer, or "I could not confirm ..." when a tool result says it may
+    not have taken effect; a flaky variant fails each distinct request once with a
+    retryable error. A run is taken again, by `resume` when `open_runs` lists it and by
+    `start` otherwise, or always by `start`, until a take ends it. The matrices, about
+    4,300 schedules in 14 s: a crash at each append, both fault kinds, unary and
+    streamed, both scripts (112); two crashes, the second at any later append (1,120);
+    a retried `start` (40); a run cut in one mode and resumed in the other (256); a drop
+    after each poll, then a new process or the same value (288); two drops (852); a
+    suspend after each poll (296) and two suspends (315), each of which must give
+    exactly the unbroken run, with no restart counted and each tool run once, and which
+    run with `restart_limit: 1`, so that a resume counted as a restart would end the
+    run; a drop, then a suspend at each of the next take's first 13 polls, by a new
+    process that waits out the dropped take's lease, which must see a suspend end that
+    wait (325); a crash at the append after a suspend (100); `restart_limit: 2` under
+    two crashes (320); and 300 seeded random schedules that mix crashes, drops and
+    suspends over the flaky three-turn script, with at most `restart_limit - 1` cuts
+    that can count as restarts. In the two-cut matrices of drops and of suspends, the
+    last second cut is past the second take's end.
+  - The oracle compares a run with an unbroken run or, when the model was told that
+    `append_to_note` may not have taken effect, with an unbroken run in which that call
+    was cut off after its intent: the answer's JSON; the log, without `RunResumed`,
+    `RunSuspended` and interrupted attempts (and failed ones with the flaky model), its
+    attempts numbered again; and the distinct requests in order. In every run besides:
+    `append_to_note` ran at most once, and once unless the model was told; every tool
+    run had a recorded intent with its key; no more sends than model intents; the
+    test's own grammar check; `RestartLimit` exactly when the log counts
+    `restart_limit` restarts in a row, by the test's own count; `RunFinished` holds
+    what the last take returned; a streamed take's `Replayed`, its `Committed` items
+    equal to the stored events, and `Done`; and a `start` again returns the same and
+    does nothing. A `suspend` must stay pending until its take has ended, then return,
+    and a take commits no new intent, `RunStarted` or `RunResumed` once its suspend is
+    raised, except in an append it had begun.
+  - `tests/resume.rs`: a run that is not there; a finished run resumed, unary and
+    streamed; divergences on forged logs (other arguments, another tool, another
+    prompt, a model call where tool calls are recorded, a step left over, a broken
+    grammar), each writing only `RunResumed` and running nothing; arguments equal as
+    JSON replay; a run that keeps diverging ends at its restart limit; a log of another
+    version that replays and one that does not; `LogTooNew` and `ModelChanged` write
+    and count nothing; a suspend in a backoff, in a wait for the lease, in a model
+    call, and in a tool call that finishes within the grace or does not, and while the
+    first of section 8's two calls runs, which stops before the second; an open `Safe`
+    call whose tool is gone on resume, answered "unavailable"; `abandon` of an open
+    model call, an open `Unsafe` call, a log that does not replay, a run whose lease
+    another worker holds, where a suspend ends the wait or the run finishes meanwhile,
+    and a run driven here; and an open intent whose row does not parse, which `abandon`
+    and the restart limit end with `RunFinished` alone.
+  - `tests/differential.rs`: each script's durable run is also cut before its last
+    append commits and resumed by another value, unary and streamed. The whole run is
+    replayed and ends with the same answer or failure, with no request and no tool call
+    again. A run whose last append also closes an open model call is left to the kill
+    tests.
+  - Unit tests: the log's grammar, one rule at a time, and its cursor; the restart
+    count; the look at a log; the close of an open call without Rig types, and none for
+    an intent that does not parse; the wait helper.
+  - `tests/agent.rs`: D-05's tests of a used id now expect the narrower `RunIdReused`
+    and a resumed run; the new futures are `Send`.
+
+**Review.** The advisor reviewed the plan of D-06 before it was built:
+
+| # | Point | Done |
+|---|---|---|
+| 1 | Live and replay cannot diverge silently; R3 matches Rig 0.47.2 | No change |
+| 2 | Blocking. `abandon` must hold the lease: acquire, reload, look again, append, release; say what a held lease does | Done; it waits, as a take does |
+| 3 | The model step must claim by event kind, not by turn | Done |
+| 4 | The commit's refusal as a host `Divergence`; the grammar refuses a `Fatal` outcome | Done |
+| 5 | Compare `start`'s input as raw canonical JSON; look again after the reload, which may give `NotFound` | Done |
+| 6 | Format and model checks before the lease too; bind the model before it | Done |
+| 7 | Say that `restart_limit: 2` is one retry, and that the restart limit can close a damaged log | Done, on `RunOptions` and above |
+| 8 | The behaviour of `suspend` in seven sentences | In `suspend`'s docs and above |
+| 9 | Blocking. Declare the scope change: section 24's split, TASKS.md, issues #6 and #7 | Done |
+| 10 | An `Unsafe` tool cannot run twice with one worker; overlap is D-07's | No change |
+| 11 | A stronger oracle: logs compared once normalised, the exact requests, `RunFinished` equal to the answer | Done |
+| 12 | More schedules: the same value after a drop, mixed modes, a suspend matrix, faults during a suspend | Done |
+| 13 | One helper for every wait, for D-07's renewal | `Watch::run` |
+| 14 | The process wrapper and the oracle in `tests/common`, able to overlap two processes | `tests/common/world.rs`; `Process::begin` gives a take to poll by hand beside another |
+| Q1 | Add `resume_stream` | Added; 2.5 amended |
+| Q2 | Build the tool step's table | Built, with point 9 |
+| Q3 | The suspend choices | Kept; the pair is in section 5's list |
+| Q4 | The `abandon` choices | Kept, with point 2 |
+| Q5 | One `Divergence` | One; a grammar rule's says "log grammar" |
+| Q6 | No token counts for a run ended without a replay | Kept; `RunSummary` says so |
+| Q7 | A small seeded random pass | Added: 300 fixed seeds, the seed printed on a failure |
+
+**Second review.** The advisor reviewed the finished diff and approved it, with nothing
+blocking. It ran the tests, clippy and the Wasm check, and mutated the driver ten
+times; points 1 to 3 are the three mutations no test caught.
+
+| # | Point | Done |
+|---|---|---|
+| 1 | A suspend before a tool intent was untested: without the check, a suspend during the first call of a batch let the second start | `tests/resume.rs` suspends section 8's run while `search_notes` runs. In the kill tests, a take commits no new intent, `RunStarted` or `RunResumed` once its suspend is raised, except in an append it had begun. The model step's check moved after the request is prepared |
+| 2 | "No restart counted" was the test's own count, not the driver's | Both suspend matrices run with `restart_limit: 1`, so a counted resume would end the run with `RestartLimit` |
+| 3 | `abandon`'s second look under the lease was untested | `tests/resume.rs`: the run finishes while `abandon` waits; `Ok(())`, nothing written |
+| 4 | An intent row that does not parse kept `abandon` and the end at the restart limit failing with `Decode` | The close is left out and `RunFinished` written alone; tested for both, and said above |
+| 5 | A suspend during `abandon`'s wait for the lease returns `Suspended`, undocumented | Documented on `abandon` and `RunError::Suspended`, and tested |
+| 6 | No test of an open `Safe` call whose tool is gone on resume | `tests/resume.rs` |
+| 7 | The two-cut matrices did not show that their last second cut is past the second take | Asserted |
+| 8 | A suspend in a wait for the lease was in no kill matrix | A drop, then a suspend at each of the next take's first 13 polls, by a new process; the matrix asserts that a suspend ended a wait for the lease |
+| 9 | Optional: compare each request's `chat_history` in mixed-mode schedules | Not done |
+| D-07 | Two wording fixes to D-07's "Done when"; `fable: advise` suggested for it | Both taken, in TASKS.md and issue #7 |
+
+Left for D-07: lease renewal beside each step through `Watch::run`, `LeaseLost` when a
+renewal finds the lease taken, and section 24's R7 (a backoff longer than the TTL); the
+kill tests in which a second worker takes a run over, also from a worker frozen between
+an intent and its effect, and exactly-once when `Safe` attempts of one key overlap. The
+kill tests' processes never overlap, and every cut releases the lease or lets it expire.

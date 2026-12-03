@@ -26,8 +26,8 @@ use rig_core::streaming::{Item, StreamEvent};
 use rig_core::structured_output::OUTPUT_TOOL_NAME;
 use rig_core::tool::ToolContext;
 use rig_durable::{
-    DurableAgent, DurableOptions, Event, FailureKind, MemoryStorage, Progress, RunError, RunId,
-    RunInput,
+    AppendFault, DurableAgent, DurableOptions, Event, FailureKind, MemoryStorage, Progress,
+    RunError, RunId, RunInput,
 };
 use serde_json::{Value, json};
 
@@ -207,24 +207,111 @@ fn run_id() -> RunId {
     RunId::new("d").unwrap()
 }
 
-/// Drives `script` unary both ways and compares. Returns rig-durable's storage.
+/// Drives `script` unary both ways and compares, then replays rig-durable's run whole.
+/// Returns rig-durable's storage.
 fn unary(script: &Script) -> (Drive, MemoryStorage) {
     block_on(async {
         let rig = rig_unary(script).await;
         let (durable, storage) = durable_unary(script).await;
         assert_eq!(rig, durable, "unary script `{}`", script.name);
+        replayed(script, false, &durable, &storage).await;
         (durable, storage)
     })
 }
 
-/// Drives `script` streamed both ways and compares. Returns rig-durable's storage.
+/// Drives `script` streamed both ways and compares, then replays rig-durable's run
+/// whole. Returns rig-durable's storage.
 fn streamed(script: &Script) -> (Drive, MemoryStorage) {
     block_on(async {
         let rig = rig_streamed(script).await;
         let (durable, storage) = durable_streamed(script).await;
         assert_eq!(rig, durable, "streamed script `{}`", script.name);
+        replayed(script, true, &durable, &storage).await;
         (durable, storage)
     })
+}
+
+/// Drives `script` again with the run's last append failing before it commits, then
+/// resumes it with another `DurableAgent` value: every step is replayed from the log,
+/// and the run ends as the unbroken one did (`unbroken`, whose events are in
+/// `storage`), with no request sent and no tool run again.
+///
+/// A run whose last append also closes an open model call, with `RunFinished`, would
+/// send that call again; the kill tests cover it.
+async fn replayed(script: &Script, streamed: bool, unbroken: &Drive, storage: &MemoryStorage) {
+    let stored = common::events(storage, &run_id()).await;
+    if matches!(stored[stored.len() - 2], Event::ModelCallInterrupted(_)) {
+        return;
+    }
+    let (model, probe, cut) = ((script.model)(), Probe::default(), MemoryStorage::new());
+    cut.fail_append(storage.appends(), AppendFault::BeforeCommit);
+    let take = |cut: &MemoryStorage| {
+        DurableAgent::new(
+            (script.agent)(model.clone(), &probe),
+            cut.clone(),
+            DurableOptions::default(),
+        )
+        .unwrap()
+    };
+    let agent = take(&cut);
+    let first = if streamed {
+        let progress: Vec<_> = agent
+            .stream(run_id(), (script.input)(), ToolContext::new())
+            .collect()
+            .await;
+        progress.into_iter().find_map(Result::err)
+    } else {
+        agent
+            .start(run_id(), (script.input)(), ToolContext::new())
+            .await
+            .err()
+    };
+    assert!(
+        matches!(first, Some(RunError::Storage(_))),
+        "script `{}`: {first:?}",
+        script.name
+    );
+    let (requests, tools) = (model.request_count(), probe.seen().len());
+    let agent = take(&cut);
+    let outcome = if streamed {
+        let mut outcome = None;
+        let mut progress = agent.resume_stream(run_id(), ToolContext::new());
+        while let Some(item) = progress.next().await {
+            match item {
+                Ok(Progress::Done(response)) => outcome = Some(Ok(answer(&response))),
+                Ok(_) => {}
+                Err(error) => outcome = Some(Err(Failure::of_durable(error))),
+            }
+        }
+        outcome.unwrap()
+    } else {
+        match agent.resume(&run_id(), ToolContext::new()).await {
+            Ok(response) => Ok(answer(&response)),
+            Err(error) => Err(Failure::of_durable(error)),
+        }
+    };
+    assert_eq!(
+        outcome, unbroken.outcome,
+        "script `{}` replayed",
+        script.name
+    );
+    assert_eq!(
+        (model.request_count(), probe.seen().len()),
+        (requests, tools),
+        "script `{}` replayed: a request or a tool call again",
+        script.name
+    );
+    let resumed = common::events(&cut, &run_id()).await;
+    assert_eq!(
+        kinds(&resumed),
+        [
+            &kinds(&stored)[..stored.len() - 1],
+            &["run_resumed", "run_finished"]
+        ]
+        .concat(),
+        "script `{}` replayed",
+        script.name
+    );
 }
 
 fn prompt() -> RunInput {

@@ -4,8 +4,10 @@ Durable, crash-and-resume runs for [Rig](https://github.com/0xPlaygrounds/rig) a
 in the style of Pi Durable. Every step of a run is appended to an event log before it
 takes effect; after a restart the run is replayed and continues where it stopped.
 
-Status: pre-release. `DurableAgent` records and drives new runs; resuming a run after a
-restart is not built yet. See [TASKS.md](TASKS.md) for the plan.
+Status: pre-release. `DurableAgent` records and drives runs, and resumes a run that a
+crash or a `suspend` stopped. Leases are not renewed yet while a run is driven, so a
+step that outlasts the lease lets a second worker take the run over. See
+[TASKS.md](TASKS.md) for the plan.
 
 ## Where the log is kept
 

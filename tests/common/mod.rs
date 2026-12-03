@@ -3,8 +3,13 @@
 
 #![allow(dead_code)]
 
+pub mod world;
+
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use rig_agent::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
 use rig_agent::{Agent, AgentBuilder};
@@ -73,11 +78,31 @@ pub struct Seen {
     pub last_event: Option<(Seq, Event)>,
 }
 
+/// A future that is pending once, waking itself, then ready: an await point where a
+/// test can drop a run.
+#[derive(Default)]
+pub struct YieldNow(bool);
+
+impl Future for YieldNow {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
 /// What the tools saw. Clones share it.
 #[derive(Clone, Default)]
 pub struct Probe {
     seen: Arc<Mutex<Vec<Seen>>>,
     storage: Option<MemoryStorage>,
+    /// Whether a tool yields once after it recorded its call, its effect.
+    yields: bool,
 }
 
 impl Probe {
@@ -86,6 +111,16 @@ impl Probe {
         Self {
             seen: Arc::default(),
             storage: Some(storage.clone()),
+            yields: false,
+        }
+    }
+
+    /// A probe whose tools yield once after their effect, so that a test can drop a
+    /// run while a tool runs.
+    pub fn yielding() -> Self {
+        Self {
+            yields: true,
+            ..Self::default()
         }
     }
 
@@ -122,6 +157,9 @@ impl Probe {
             key,
             last_event,
         });
+        if self.yields {
+            YieldNow::default().await;
+        }
     }
 }
 

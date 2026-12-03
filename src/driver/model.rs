@@ -1,5 +1,7 @@
 //! The model step (design note, section 6): read the turn's attempts from the log, feed a
-//! recorded answer to the machine, or run the next attempt live, unary or streamed.
+//! recorded answer to the machine, or run the next attempt live, unary or streamed. A
+//! recorded step is first checked against the machine: its request's history must be
+//! the machine's.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -12,24 +14,31 @@ use rig_agent::run::{
 };
 use rig_core::completion::Message;
 use rig_core::error::ErrorReport;
+use rig_core::json_utils::to_canonical_string;
 use rig_core::message::AssistantContent;
 use rig_core::streaming::{Item, Part, StreamEvent};
 
 use super::log::ModelEnd;
 use super::unforce::unforce_output_tool;
-use super::{Stop, Take, small};
+use super::{Stop, Take, Waited, small};
 use crate::agent::Progress;
 use crate::error::RunError;
 use crate::event::{
-    Event, FailureKind, ModelCallFinished, ModelCallStarted, ModelOutcome, RetryPolicy,
-    StreamedAnswer,
+    Event, FailureKind, ModelCallFinished, ModelCallInterrupted, ModelCallStarted, ModelOutcome,
+    RetryPolicy, StreamedAnswer,
 };
 use crate::storage::Storage;
 
 /// What the log says to do next for a turn's model call.
 enum Next {
-    /// Run this attempt live, after waiting this long.
-    Live { attempt: u32, wait_ms: u64 },
+    /// Run this attempt live, after waiting this long. `close` closes the attempt
+    /// before it, which the process stopped during, in the transaction of the new
+    /// attempt's intent.
+    Live {
+        attempt: u32,
+        wait_ms: u64,
+        close: Option<ModelCallInterrupted>,
+    },
     /// Feed this recorded answer to the machine. Boxed: it is large.
     Apply(Box<ModelOutcome>),
     /// End the run.
@@ -57,19 +66,99 @@ impl<S: Storage> Take<'_, S> {
         history: Vec<Arc<Message>>,
     ) -> Result<(), Stop> {
         let recorded_turn = small(turn, "turn")?;
+        if self
+            .writer
+            .log
+            .enter_model(recorded_turn)
+            .map_err(Stop::Host)?
+        {
+            self.check_history(recorded_turn, &prompt, &history)?;
+        }
         loop {
             match self.next_model_action(recorded_turn) {
                 Next::Apply(outcome) => return self.apply(run, turn, *outcome),
                 Next::Stop(stop) => return Err(stop),
-                Next::Live { attempt, wait_ms } => {
+                Next::Live {
+                    attempt,
+                    wait_ms,
+                    close,
+                } => {
                     if wait_ms > 0 {
-                        self.writer.clock.sleep(wait_ms).await;
+                        let watch = self.watch.clone();
+                        let wait = self.writer.clock.sleep(wait_ms);
+                        if let Waited::Suspended = watch.run(wait, false).await {
+                            return Err(Stop::Suspend(close));
+                        }
                     }
-                    self.live_model_attempt(run, recorded_turn, attempt, &prompt, &history)
+                    self.live_model_attempt(run, recorded_turn, attempt, close, &prompt, &history)
                         .await?;
                 }
             }
         }
+    }
+
+    /// Checks a recorded step against the machine (design note, section 6): attempt 1's
+    /// request holds the preamble message `prepare_request` puts first, if any, then
+    /// the history and the prompt, which must be the machine's, as canonical JSON. A
+    /// request with one message more than the history and the prompt has a preamble,
+    /// which is a system message; any other length diverges.
+    fn check_history(
+        &self,
+        turn: u32,
+        prompt: &Arc<Message>,
+        history: &[Arc<Message>],
+    ) -> Result<(), Stop> {
+        let (seq, request) = self
+            .writer
+            .log
+            .request(turn)
+            .ok_or_else(|| Stop::internal(format!("turn {turn} has no recorded request")))?;
+        let recorded = &request.request.chat_history;
+        let skip = match recorded.len().checked_sub(history.len() + 1) {
+            Some(0) => Some(0),
+            Some(1) if matches!(*recorded[0], Message::System { .. }) => Some(1),
+            _ => None,
+        };
+        let machine: Vec<&Message> = history
+            .iter()
+            .chain(std::iter::once(prompt))
+            .map(|message| &**message)
+            .collect();
+        let canonical = |messages: &[&Message]| {
+            serde_json::to_value(messages).map(|value| to_canonical_string(&value))
+        };
+        let same = match skip {
+            Some(skip) => {
+                let recorded: Vec<&Message> =
+                    recorded[skip..].iter().map(|message| &**message).collect();
+                match (canonical(&recorded), canonical(&machine)) {
+                    (Ok(recorded), Ok(machine)) => recorded == machine,
+                    _ => false,
+                }
+            }
+            None => false,
+        };
+        if same {
+            return Ok(());
+        }
+        Err(Stop::Host(RunError::Divergence {
+            seq,
+            expected: format!(
+                "model_call_started turn {turn} attempt 1 whose request holds the run's \
+                 history and prompt ({} messages)",
+                machine.len()
+            ),
+            found: format!(
+                "model_call_started turn {turn} attempt 1 whose request holds other messages \
+                 ({} of them{})",
+                recorded.len() - skip.unwrap_or(0),
+                if skip == Some(1) {
+                    " after the system preamble"
+                } else {
+                    ""
+                }
+            ),
+        }))
     }
 
     /// Reads the turn's attempts from the log; none means live.
@@ -79,6 +168,7 @@ impl<S: Storage> Take<'_, S> {
             return Next::Live {
                 attempt: 1,
                 wait_ms: 0,
+                close: None,
             };
         };
         match &last.end {
@@ -92,21 +182,34 @@ impl<S: Storage> Take<'_, S> {
                 Next::Live {
                     attempt: last.attempt.saturating_add(1),
                     wait_ms: backoff(policy, failed),
+                    close: None,
                 }
             }
             Some(ModelEnd::Finished(outcome)) => Next::Apply(Box::new((*outcome).clone())),
-            // Only a resume finds an open or interrupted model call (D-06).
-            Some(ModelEnd::Interrupted) | None => Next::Stop(Stop::internal(format!(
-                "model call {turn}/{} is open in a run this take started",
-                last.attempt
-            ))),
+            // Stopped by `suspend`: attempt 1's request is sent again at once.
+            Some(ModelEnd::Interrupted) => Next::Live {
+                attempt: last.attempt.saturating_add(1),
+                wait_ms: 0,
+                close: None,
+            },
+            // The process stopped during the call: it is closed, and attempt 1's request
+            // is sent again at once. That counts as a restart, not against
+            // `model_retry` (design note, section 6).
+            None => Next::Live {
+                attempt: last.attempt.saturating_add(1),
+                wait_ms: 0,
+                close: Some(ModelCallInterrupted {
+                    turn,
+                    attempt: last.attempt,
+                }),
+            },
         }
     }
 
     /// Feeds a recorded answer through the API it was recorded from (design note,
     /// section 5). Nothing is sent.
     fn apply(&self, run: &mut AgentRun, turn: usize, outcome: ModelOutcome) -> Result<(), Stop> {
-        let request = self
+        let (_, request) = self
             .writer
             .log
             .request(small(turn, "turn")?)
@@ -138,12 +241,14 @@ impl<S: Storage> Take<'_, S> {
     }
 
     /// Runs one attempt of turn `turn`'s model call under the commit rule: its intent,
-    /// the call, its outcome.
+    /// after `close` in one transaction, the call, its outcome. A `suspend` during the
+    /// call drops it and closes the attempt.
     async fn live_model_attempt(
         &mut self,
         run: &mut AgentRun,
         turn: u32,
         attempt: u32,
+        close: Option<ModelCallInterrupted>,
         prompt: &Arc<Message>,
         history: &[Arc<Message>],
     ) -> Result<(), Stop> {
@@ -153,27 +258,49 @@ impl<S: Storage> Take<'_, S> {
         } else {
             None
         };
-        self.commit(vec![Event::ModelCallStarted(ModelCallStarted {
+        // Suspended before a new intent, also while the request was prepared: nothing
+        // more is sent.
+        if self.watch.suspending() {
+            return Err(Stop::Suspend(close));
+        }
+        let started = Event::ModelCallStarted(ModelCallStarted {
             turn,
             attempt,
             model: self.started.model.clone(),
             request,
-        })])
+        });
+        self.commit(
+            close
+                .map(Event::ModelCallInterrupted)
+                .into_iter()
+                .chain([started])
+                .collect(),
+        )
         .await?;
         let request = self
             .writer
             .log
             .request(turn)
-            .cloned()
+            .map(|(_, request)| request.clone())
             .ok_or_else(|| Stop::internal(format!("turn {turn} has no recorded request")))?;
-        let outcome = if self.writer.progress.is_some() {
-            self.stream_reply(run, &request).await?
+        let watch = self.watch.clone();
+        let call = if self.writer.progress.is_some() {
+            watch.run(self.stream_reply(run, &request), false).await
         } else {
-            match self.model.call(request.request.clone()).await {
-                Ok(response) => {
-                    ModelOutcome::Answered(ModelTurn::from_policy(&response, request.policy))
-                }
-                Err(report) => ModelOutcome::Failed(report),
+            let call = self.model.call(request.request.clone());
+            match watch.run(call, false).await {
+                Waited::Done(Ok(response)) => Waited::Done(Ok(ModelOutcome::Answered(
+                    ModelTurn::from_policy(&response, request.policy),
+                ))),
+                Waited::Done(Err(report)) => Waited::Done(Ok(ModelOutcome::Failed(report))),
+                Waited::Suspended => Waited::Suspended,
+            }
+        };
+        let outcome = match call {
+            Waited::Done(outcome) => outcome?,
+            // The reply is dropped; its provisional items are void.
+            Waited::Suspended => {
+                return Err(Stop::Suspend(Some(ModelCallInterrupted { turn, attempt })));
             }
         };
         self.commit(vec![Event::ModelCallFinished(ModelCallFinished {

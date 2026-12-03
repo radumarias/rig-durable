@@ -121,7 +121,11 @@ impl Versions {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunOptions {
-    /// Restarts in a row, with no committed outcome between them, that end the run.
+    /// Restarts in a row, with no committed outcome between them, that end the run: the
+    /// take that would resume the run for the `restart_limit`-th time in a row ends it
+    /// instead. So 1 ends a run at its first restart, and 2 allows one retry. A resume
+    /// after [`suspend`](crate::DurableAgent::suspend) is not a restart (design note,
+    /// section 6).
     pub restart_limit: u32,
     /// For model errors Rig marks retryable.
     pub model_retry: RetryPolicy,
@@ -334,9 +338,10 @@ pub struct RunSummary {
     pub ok: bool,
     /// The answer's text, or the failure's message.
     pub text: String,
-    /// Input tokens of the whole run, when reported.
+    /// Input tokens of the whole run, when reported. `None` also for a run ended without
+    /// a replay, at its restart limit or by `abandon`, whose tokens are not counted.
     pub input_tokens: Option<u64>,
-    /// Output tokens of the whole run, when reported.
+    /// Output tokens of the whole run, when reported, and `None` as for `input_tokens`.
     pub output_tokens: Option<u64>,
 }
 

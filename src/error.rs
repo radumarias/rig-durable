@@ -2,10 +2,12 @@
 //! run's [`RunFailure`] (design note, section 6).
 
 use rig_agent::run::PromptError;
+use rig_core::completion::ModelRef;
 use rig_core::effect::HandlerKey;
 use rig_core::error::ErrorReport;
 
-use crate::event::{DecodeError, FailureKind, RunFailure};
+use crate::event::{DecodeError, FailureKind, RunFailure, Versions};
+use crate::id::Seq;
 use crate::storage::StorageError;
 
 /// Why a run returned without an answer.
@@ -18,12 +20,63 @@ pub enum RunError {
     /// The run ended without an answer. Its `RunFinished { Err }` is in the log.
     #[error("the run failed: {}", .0.message)]
     Failed(RunFailure),
-    /// `start` of a run id whose log already has events. Nothing was written.
+    /// `start` or `stream` of a run id whose log holds another prompt or history.
+    /// Nothing was written.
     #[error("the run id is already used by another run")]
     RunIdReused,
+    /// `resume` or `abandon` of a run id whose log has no event. Nothing was written.
+    #[error("no run has this id")]
+    NotFound,
     /// The run is being driven by this [`DurableAgent`](crate::DurableAgent) already.
     #[error("the run is being driven in this process")]
     Busy,
+    /// [`DurableAgent::suspend`](crate::DurableAgent::suspend) stopped the run. It is
+    /// open, and `resume` continues it. From `abandon`, the suspend ended its wait for
+    /// the lease, and nothing was written.
+    #[error("the run was suspended")]
+    Suspended,
+    /// The log does not match the run that this build replays from it: the next
+    /// recorded event is not the step the machine asks for, events are left over, or
+    /// the log breaks its grammar. The log is damaged, or was written by a build whose
+    /// machine behaves differently. Only the take's `RunResumed` was written; the run
+    /// stays open, and the host may leave it or abandon it.
+    #[error("the log diverges at event {seq}: expected {expected}, found {found}")]
+    Divergence {
+        /// The recorded event that does not match.
+        seq: Seq,
+        /// What this build expected there.
+        expected: String,
+        /// What the log holds.
+        found: String,
+    },
+    /// The run was written by other versions, and its log does not decode or replay
+    /// in this build. The host may abandon it.
+    #[error("the run was written by rig-durable {} with rig-agent {} and cannot go on in this build: {cause}", .written_by.rig_durable, .written_by.rig_agent)]
+    Incompatible {
+        /// The versions recorded in the run's `RunStarted`.
+        written_by: Versions,
+        /// The divergence or decode error.
+        #[source]
+        cause: Box<RunError>,
+    },
+    /// An event was written by a newer build. Nothing was written, and the run is
+    /// left as it is for that build to read.
+    #[error("event {seq} has log format {format}, newer than this build reads")]
+    LogTooNew {
+        /// The event's seq.
+        seq: Seq,
+        /// The event's format.
+        format: u16,
+    },
+    /// The agent's model is not the run's: its label differs from the one recorded in
+    /// `RunStarted`. Nothing was written.
+    #[error("the run's model is `{recorded}`, the agent's is `{current}`")]
+    ModelChanged {
+        /// The model recorded in the run.
+        recorded: ModelRef,
+        /// The agent's model now.
+        current: ModelRef,
+    },
     /// Another worker took the run's lease, and the append was refused. The run is
     /// that worker's now.
     #[error("the run's lease was taken by another worker")]
@@ -44,10 +97,28 @@ pub enum RunError {
     /// `#[non_exhaustive]`).
     #[error("Rig gave a step this build of rig-durable does not know")]
     UnknownRigStep,
-    /// A broken invariant: a storage answer no backend may give, or a log state only a
-    /// resume can produce.
+    /// A broken invariant: a storage answer no backend may give.
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl RunError {
+    /// `self` as [`RunError::Incompatible`] when it is a decode error or a divergence
+    /// and the run was written by other versions than this build's.
+    pub(crate) fn written_by(self, versions: Option<&Versions>) -> Self {
+        match versions {
+            Some(versions)
+                if *versions != Versions::current()
+                    && matches!(self, RunError::Decode(_) | RunError::Divergence { .. }) =>
+            {
+                RunError::Incompatible {
+                    written_by: versions.clone(),
+                    cause: Box::new(self),
+                }
+            }
+            _ => self,
+        }
+    }
 }
 
 impl From<StorageError> for RunError {
