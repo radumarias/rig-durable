@@ -627,11 +627,14 @@ to shorten replay is a later optimisation (D-14, log compaction). v0 runs are sh
 
 When a tool call's intent is first written, its replay class is fixed:
 
-- `Safe` if the tool's advertised `ToolDefinition` (recorded in the turn's request)
-  says `read_only_hint: true` or `idempotent_hint: true`, or the run's
-  `options.tool_replay` says `Safe`. These are Rig's tool annotations, which follow
-  MCP's. Rig's own `Touches::Reads` reads the same way: "run again after a restart".
-- `Unsafe` otherwise, including when nothing is stated.
+- What the run's `options.tool_replay` says for the tool, when it names it. The
+  override wins both ways: `Safe` for a tool that states nothing, and `Unsafe` for one
+  whose annotations the host does not trust (section 17).
+- Else `Safe` if the tool's advertised `ToolDefinition` (recorded in the turn's request)
+  says `read_only_hint: true` or `idempotent_hint: true`. These are Rig's tool
+  annotations, which follow MCP's. Rig's own `Touches::Reads` reads the same way: "run
+  again after a restart".
+- Else `Unsafe`, including when nothing is stated.
 
 Every attempt of a call gets the same `IdempotencyKey` in its `ToolContext`, beside the
 host's inbound context. A tool that changes something outside the app passes the key on
@@ -1430,3 +1433,174 @@ behind the `browser` feature. Its choices:
   wasm32 too. A new `browser` job installs `wasm-bindgen-cli` 0.2.130 and Playwright's
   Chromium, runs clippy on the harness and runs `node tests/browser/run.mjs`. The fmt
   job also checks the harness.
+
+## 24. Changes made by D-05
+
+D-05 adds `DurableAgent` (sections 2.2, 2.5, 4 to 8 and 11). It starts a new run and
+drives it live through `AgentRun`, unary or streamed, appending each event before the
+step it records. Resuming is D-06's and D-07's.
+
+- **Section 2.5's title.** "The surface D-05 builds" is the surface that D-05 to D-07
+  build together. D-05 builds `new`, `start`, `stream`, `delete` and `open_runs`, with
+  `agent()` and `storage()`. `resume`, `suspend` and `abandon` have no behaviour without
+  replay; they come with D-06, with the signatures of 2.5, and D-05 ships no stubs.
+  Until D-06, `start` or `stream` of an id whose log has any event returns
+  `RunIdReused`, a wider refusal than 2.5's that D-06 narrows to "another input". So a
+  run that a crash left open can be neither continued nor deleted (`delete` refuses a
+  run without `RunFinished`) until D-06, which is acceptable before a release.
+- **The split.**
+
+  | Row | Gets |
+  |---|---|
+  | D-05 | `new` with its refusals; `start` and `stream` of a new id; `delete`; `open_runs`; the busy set; lease acquire (waiting out a held lease) and release on every return path; the live model step, unary and streamed, with `model_retry`; the live tool step with the replay class, the idempotency key, the "unavailable" answer and Rig's dispatch-error table; `finish`, which closes an open intent in the transaction of `RunFinished` |
+  | D-06 | `resume`, `suspend`, `abandon`; `start` and `stream` of a used id; the format, model and restart checks; the replay branch of the model step; divergence; a real `Progress::Replayed { through }`; the kill tests |
+  | D-07 | The replay branch of the tool step (the open-intent table of section 7); lease renewal beside each step; the exactly-once kill tests and the second-worker test |
+
+- **The public API as built.** `Clock` and `SystemClock` (`rig_core::now_ms` and
+  `wasm_compat::sleep`). `DurableOptions`, `Clone`, whose `Default` is no owner, no
+  reclaim, leases of 30 s, the `SystemClock` and `RunOptions::default()`. `RunInput {
+  prompt, history }` with `new` and `with_history`. `Progress`: `Replayed { through }`
+  first (`Seq::ZERO` for a new run), `Provisional(Item<StreamEvent>)`, `Committed { seq,
+  event: Box<Event> }` and `Done(PromptResponse)` last. `RunError`: `Failed(RunFailure)`
+  when `RunFinished { Err }` is in the log, and the host errors `RunIdReused`, `Busy`,
+  `LeaseLost` (an append answered `Fenced`), `Storage`, `Encode`, `Decode`,
+  `ModelUnavailable(Box<ErrorReport>)` (nothing written), `UnknownRigStep` and
+  `Internal`. `BuildError`: `Hooks(names)` and `DynamicContext(keys)`. The three enums
+  are `#[non_exhaustive]`. The event and the error report are boxed so that stream
+  items and results stay small.
+- **Owner ids.** `owner: None` draws a `uuid` v4 once per `DurableAgent` value, not per
+  process as 2.5 said. The busy set is per value too, so two values over one storage
+  are two workers, and section 11's "always reclaim its own lease" holds per value.
+  `DurableAgent` is not `Clone`. `rig_core::id::generate()` is not used: on
+  `wasm32-unknown-unknown` it draws from `fastrand` without its `js` feature, which has
+  a fixed seed, so every tab would draw the same id. `uuid` gets `js` there, as rig-core
+  already enables.
+- **Round-trip before append.** `commit` stamps `at_ms` from the clock, encodes each
+  event, decodes that encoding, and only then appends. A Rig value whose serde does not
+  round-trip is therefore caught with nothing written: the run ends as `Other` ("the
+  `<kind>` event cannot be recorded"), closing any open intent in the transaction of
+  `RunFinished`, and an unrecordable `RunStarted` returns `Decode` or `Encode` with the
+  log empty. The decoded events are what the machine sees: the request sent to the
+  model, every outcome fed to `AgentRun`, and `Progress::Committed`. A live take thus
+  feeds the machine what a replay of its log would. The cost is one parse per event and
+  no storage read.
+- **Steps read the log.** Each step reads its turn's attempts from the take's `Log`,
+  and none means live: a model attempt's number is the recorded attempts plus one, the
+  backoff counts the recorded `Failed` outcomes, attempt 1's request is read from the
+  log, and a tool call's result is the committed one. D-06 fills the same `Log` from
+  storage instead of rewriting the steps. The states only a resume can produce (an open
+  or interrupted model call, an open tool call) are `RunError::Internal` in D-05.
+- **Decisions read from `RunStarted`.** The machine is built with `AgentRun::from_spec`
+  from the decoded `RunStarted`. The invalid-call policy is read from its `spec`, and
+  `model_retry` and `tool_replay` from its `options`, never from `DurableOptions`, so a
+  run keeps the options it started with.
+- **Model retry**, which stock Rig does not have: Rig's driver ends a run on any model
+  error. A `Failed` attempt whose report is retryable is tried again after `min(base *
+  2^(failed - 1), max)` on the clock, with `ModelCallStarted { request: None }`, until
+  `model_retry.max_attempts`. Then, or at once for an error that is not retryable, the
+  run ends as `Model` with the report's message.
+- **Streaming.** `Provisional` items mirror Rig's streaming driver: the items of a call
+  to a tool the turn does not allow are held, then re-emitted or dropped when the call's
+  end settles it, and a cut-off call is checked with a read-ahead before the invalid-call
+  policy. A stream error, an item the assembler refuses, and a failed end of the stream
+  are each recorded as `ModelCallFinished { Failed }`. The items of a `Failed` attempt
+  are void, since the call is tried again or the run ends; the docs of `Progress` tell a
+  consumer to discard them. Rig's streamed `FinalResponse` carries the provider's raw
+  choice of the last turn; `stream` returns the machine's response, which differs only
+  when the last turn had a call dropped by `Ignore`.
+- **The returned response.** `start` and `stream` return the in-memory `PromptResponse`
+  once `RunFinished` is durable, so its `output_tool_calls()` is right. That count is not
+  serialised, so a response read back from `RunFinished` (D-06, for a finished run)
+  reports 0. It is the one difference between a live and a replayed answer.
+- **Tools.** The `IdempotencyKey` is put into a clone of the host's `ToolContext` before
+  `ToolCallStarted` is committed, so that no failure but the effect's comes between
+  intent and effect. The replay class follows section 7, whose override now wins both
+  ways. A tool missing from the turn's catalog gets `ToolCallStarted` and
+  `ToolCallInterrupted { answer: Some(unavailable) }` in one append; the unavailable
+  result is Rig's own `not_found` answer with `unknown_tool_feedback`. A fatal dispatch
+  error is `ToolCallFinished { Fatal }` and `RunFinished` in one append.
+- **Leases.** `start` reads the log before taking the lease and refuses a used id
+  without it, so a second `start` of a running id does not raise the epoch and fence the
+  healthy run. On `Held` it sleeps on the clock until `expires_at_ms` and tries again. It
+  releases on every return path; a release that fails leaves the lease to expire. Until
+  D-07 renews leases, a step longer than `lease_ttl_ms` leaves the run open to a waiting
+  worker, which takes it over; the first worker's next append is `Fenced`, so it returns
+  `LeaseLost` and writes no `RunFinished`.
+- **Where Rig 0.47.2 does not fit the note.**
+  1. Rig's driver runs a call on the handler its catalog pinned (`Beside.handler`,
+     crate-private). rig-durable binds the handler-table entry under that registration's
+     key after the intent is committed. They differ only if the tool was registered
+     again during that append, which gives the key a new generation: Rig would run the
+     pinned handler, while rig-durable ends the run with `HandlerUnavailable`. Accepted.
+  2. The invalid-call policy and the malformed-call limit are `AgentRunner` settings
+     with no `AgentBuilder` setter, so `agent.run_spec()` always records `Fail` and no
+     limit, and `Ignore` cannot be reached through `start`. The crate-private
+     `drive_new` and `stream_new` take the spec to record; unit tests use them. A
+     public per-run override is left to D-11.
+  3. `unforce_output_tool` is crate-private, so `src/driver/unforce.rs` copies it with
+     its MIT notice. Only Rig's `Extractor` names an output tool, so its test compares
+     an extractor with a durable run given the extractor's spec.
+  4. Hooks are counted as `program_names()` less the handlers' layers. Dynamic context
+     is checked first, as it installs a hook too. Memory cannot be detected, and `new`'s
+     docs say it is ignored.
+  5. `PromptResponse` has no `PartialEq`; the tests compare its JSON and
+     `output_tool_calls()`.
+- **Tests.**
+  - `tests/events.rs`, the row's check: section 8's run through `start` and through
+    `stream`, read back with `storage.load`. The ten events and their fields, the keys
+    `r1/1/0` and `r1/1/1`, `RunFinished` equal to the returned answer, ten appends, and
+    the lease free afterwards. Streamed: `Streamed` outcomes, then `Replayed`,
+    `Committed` in seq order equal to the stored events, `Provisional` items only inside
+    a model call, and `Done` last.
+  - `tests/differential.rs`, section 2.2's test: each script through `Agent::prompt`
+    (awaited and streamed) and through `start` and `stream`, comparing the answer or the
+    failure (with the `MaxTurns` history), every request, the tool calls in order (Rig's
+    default tool concurrency is 1) and the streamed items. Scripts: section 8; text
+    only; with history; malformed arguments; a tool that fails; a streamed reply cut off
+    in an allowed and in a garbled call; an output schema; the output tool; `MaxTurns`;
+    retrieved tools after a prompt with no text, which needs Rig's retrieval query; an
+    unknown tool under `Fail`, closed by `ModelCallInterrupted` when streamed.
+  - `tests/commit_rule.rs`: a failed append at each of the ten appends, before and after
+    commit, stops the run before the next effect, with no `Committed` or `Done` for it.
+    A tool and the model each find their own intent last in storage, the model with the
+    request it received. A tool output and a history that cannot be read back.
+  - `tests/agent.rs`: what `new` refuses, a used id, the busy set, a held lease waited
+    out, a worker whose lease was taken over, model retries and the run's recorded
+    policy, a tool removed from the registry, a handler deregistered, the host's tool
+    context, and `Send` futures.
+  - Unit tests: `Ignore` and the malformed-call limit against Rig's runner settings,
+    unary and streamed; the output tool unforced for native output, kept at `auto`, and
+    still forced, against Rig's extractor; the replay class; the backoff; the
+    `PromptError` mapping.
+- **Dependencies.** `futures` moves to the dependencies (`mpsc`, `poll_fn`,
+  `now_or_never`); `uuid` 1.29.3 with `v4`, and `js` on `wasm32-unknown-unknown`.
+  rig-agent's `test-utils` and `http` are dev-dependencies. CI is unchanged.
+
+**Review.** The advisor reviewed the plan of D-05 before it was built:
+
+| # | Point | Done |
+|---|---|---|
+| 1 | Blocking. Decode before the append, not after, or an unreadable event is durable | Fixed: encode, decode, then append (above) |
+| 2 | The order of intent, effect, outcome and feeding the machine is right | No change |
+| 3 | Put the idempotency key in the context before the intent | Fixed |
+| 4 | A tool registered again mid-append fails as `HandlerUnavailable` where Rig would run it | Accepted and stated (above, and in the code) |
+| 5 | A failed streamed attempt has sent `Provisional` items | Stated in the docs of `Progress` |
+| 6 | Blocking. Step state must come from the log, or D-06 rewrites the steps | Fixed: attempts, backoff, request and results are read from the `Log` |
+| 7 | Blocking. `tool_replay` and `model_retry` from the decoded `RunStarted` | Fixed, with a test that a run follows its recorded retry policy |
+| 8 | The fence in what the steps borrow, the lease outside | Fixed: the writer holds the `Fence`, `drive_new` the `Lease` |
+| 9 | Nothing else frozen wrongly | No change |
+| 10 | An owner per value; clones must share owner and busy set | An owner per value; `DurableAgent` is not `Clone` |
+| 11 | Without renewal a slow step is stealable, and a second `start` fences a healthy run | Stated; the log is read before acquiring; the takeover test checks `LeaseLost` and no `RunFinished` |
+| 12 | Say which response is returned | Stated (above) |
+| 13 | The section 8 check reads storage; ten appends; the lease free | Done |
+| 14 | A model mirror of the tool's commit test, both faults, no `Committed` or `Done` | Done |
+| 15 | Differential gaps: unforce, retrieval query, unknown tool under `Fail`, streamed items, concurrency | Done; a deliberately broken retrieval query and a disabled unforce each failed their test |
+| 16 | The two tests prove the row; live equal to replay waits for D-06 | No change |
+| Q1 | No stubs for `resume`, `suspend`, `abandon` | Agreed; 2.5's title corrected above |
+| Q2 | Keep the read-back | Kept, before the append; `Committed` carries the decoded event |
+| Q3 | Does an `Unsafe` override demote? | Yes, the override wins both ways; section 7 amended |
+| Q4 | `drive_new` stays crate-private | Kept; the unit tests are differentials against Rig's runner |
+
+Left for D-11: the `'_` borrow of `stream`, which keeps a host from moving it to another
+task, and the public fields of `DurableOptions` and `RunInput`, which have no
+`#[non_exhaustive]`.
