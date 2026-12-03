@@ -137,9 +137,11 @@ impl Versions {
 }
 
 /// Everything that steers decisions, recorded so that every resume of the run decides
-/// the same way, whatever the host's options are by then.
+/// the same way, whatever the host's options are by then. Built from [`Default`] with
+/// the `with_*` setters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RunOptions {
     /// Restarts in a row, with no committed outcome between them, that end the run: the
     /// take that would resume the run for the `restart_limit`-th time in a row ends it
@@ -153,6 +155,30 @@ pub struct RunOptions {
     pub tool_replay: BTreeMap<String, ToolReplay>,
 }
 
+impl RunOptions {
+    /// The same options with `restart_limit`.
+    #[must_use]
+    pub fn with_restart_limit(mut self, restart_limit: u32) -> Self {
+        self.restart_limit = restart_limit;
+        self
+    }
+
+    /// The same options with `model_retry`.
+    #[must_use]
+    pub fn with_model_retry(mut self, model_retry: RetryPolicy) -> Self {
+        self.model_retry = model_retry;
+        self
+    }
+
+    /// The same options with calls to the tool `name` given the replay class `replay`,
+    /// whatever its annotations say.
+    #[must_use]
+    pub fn with_tool_replay(mut self, name: impl Into<String>, replay: ToolReplay) -> Self {
+        self.tool_replay.insert(name.into(), replay);
+        self
+    }
+}
+
 impl Default for RunOptions {
     /// `restart_limit` 5, the default [`RetryPolicy`], no overrides.
     fn default() -> Self {
@@ -164,9 +190,11 @@ impl Default for RunOptions {
     }
 }
 
-/// How a model call that failed with a retryable error is tried again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// How a model call that failed with a retryable error is tried again. Built from
+/// [`Default`] with the `with_*` setters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RetryPolicy {
     /// Failed attempts of one turn after which the run ends.
     pub max_attempts: u32,
@@ -174,6 +202,29 @@ pub struct RetryPolicy {
     pub base_delay_ms: u64,
     /// The longest wait.
     pub max_delay_ms: u64,
+}
+
+impl RetryPolicy {
+    /// The same policy with `max_attempts`.
+    #[must_use]
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    /// The same policy with a first wait of `ms` milliseconds.
+    #[must_use]
+    pub fn with_base_delay_ms(mut self, ms: u64) -> Self {
+        self.base_delay_ms = ms;
+        self
+    }
+
+    /// The same policy with waits of at most `ms` milliseconds.
+    #[must_use]
+    pub fn with_max_delay_ms(mut self, ms: u64) -> Self {
+        self.max_delay_ms = ms;
+        self
+    }
 }
 
 impl Default for RetryPolicy {

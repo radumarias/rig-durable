@@ -33,7 +33,20 @@ use crate::id::{RunId, Seq};
 use crate::storage::{Acquired, Lease, Storage, StoredEvent};
 
 /// How a [`DurableAgent`] takes leases and what it records in each new run.
+///
+/// Built from [`Default`] with the `with_*` setters, so that a field added later is not
+/// a breaking change:
+///
+/// ```
+/// use rig_durable::DurableOptions;
+///
+/// let options = DurableOptions::default()
+///     .with_owner("worker-1")
+///     .with_lease_ttl_ms(60_000);
+/// assert_eq!(options.owner.as_deref(), Some("worker-1"));
+/// ```
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct DurableOptions {
     /// The lease owner id. `None`: a fresh random id for each [`DurableAgent`] value,
     /// which then always reclaims its own leases (design note, section 11).
@@ -73,6 +86,50 @@ impl Default for DurableOptions {
     }
 }
 
+impl DurableOptions {
+    /// The same options with `owner` as the lease owner id.
+    #[must_use]
+    pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    /// The same options with [`reclaim_own_leases`](Self::reclaim_own_leases) set.
+    #[must_use]
+    pub fn with_reclaim_own_leases(mut self, reclaim: bool) -> Self {
+        self.reclaim_own_leases = reclaim;
+        self
+    }
+
+    /// The same options with leases of `ms` milliseconds.
+    #[must_use]
+    pub fn with_lease_ttl_ms(mut self, ms: u64) -> Self {
+        self.lease_ttl_ms = ms;
+        self
+    }
+
+    /// The same options with a suspend grace of `ms` milliseconds.
+    #[must_use]
+    pub fn with_suspend_grace_ms(mut self, ms: u64) -> Self {
+        self.suspend_grace_ms = ms;
+        self
+    }
+
+    /// The same options with `clock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The same options with `run` recorded in each new run.
+    #[must_use]
+    pub fn with_run(mut self, run: RunOptions) -> Self {
+        self.run = run;
+        self
+    }
+}
+
 impl fmt::Debug for DurableOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DurableOptions")
@@ -85,8 +142,9 @@ impl fmt::Debug for DurableOptions {
     }
 }
 
-/// What a run starts from.
+/// What a run starts from: [`RunInput::new`], and [`RunInput::with_history`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RunInput {
     /// The prompt.
     pub prompt: Message,

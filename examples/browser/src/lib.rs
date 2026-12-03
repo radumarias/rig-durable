@@ -24,13 +24,11 @@ fn start() {
 }
 
 fn options() -> DurableOptions {
-    DurableOptions {
-        // A stable owner id lets the next page load take back its own lease at once. Set
-        // it only when no other worker uses the file under the same id.
-        owner: Some("example-worker".into()),
-        reclaim_own_leases: true,
-        ..DurableOptions::default()
-    }
+    // A stable owner id lets the next page load take back its own lease at once. Set
+    // it only when no other worker uses the file under the same id.
+    DurableOptions::default()
+        .with_owner("example-worker")
+        .with_reclaim_own_leases(true)
 }
 
 fn fail(message: impl std::fmt::Display) -> JsValue {

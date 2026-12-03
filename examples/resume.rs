@@ -26,13 +26,11 @@ use rig_durable::rig_core::tool::ToolContext;
 use rig_durable::{DurableAgent, DurableOptions, RunId, RunInput, SqliteStorage};
 
 fn options() -> DurableOptions {
-    DurableOptions {
-        // A stable owner id lets the restarted process take back its own lease at once.
-        // Set it only when no other process uses the file under the same id.
-        owner: Some("example-worker".into()),
-        reclaim_own_leases: true,
-        ..DurableOptions::default()
-    }
+    // A stable owner id lets the restarted process take back its own lease at once.
+    // Set it only when no other process uses the file under the same id.
+    DurableOptions::default()
+        .with_owner("example-worker")
+        .with_reclaim_own_leases(true)
 }
 
 fn main() {

@@ -25,10 +25,7 @@ fn r1() -> RunId {
 }
 
 fn with_clock(clock: &Arc<TestClock>) -> DurableOptions {
-    DurableOptions {
-        clock: clock.clone(),
-        ..DurableOptions::default()
-    }
+    DurableOptions::default().with_clock(clock.clone())
 }
 
 struct Named;
@@ -292,11 +289,7 @@ fn a_frozen_worker_is_taken_over_and_stops_without_finishing() {
     let agent = DurableAgent::new(
         waiting_agent(&wait),
         storage.clone(),
-        DurableOptions {
-            owner: Some("A".into()),
-            lease_ttl_ms: 5_000,
-            ..with_clock(&clock)
-        },
+        with_clock(&clock).with_owner("A").with_lease_ttl_ms(5_000),
     )
     .unwrap();
 
@@ -524,17 +517,14 @@ fn model_retries_follow_the_runs_recorded_policy() {
             unavailable_turn(),
             MockTurn::text("hi"),
         ]);
-        let options = DurableOptions {
-            run: RunOptions {
-                model_retry: RetryPolicy {
-                    max_attempts: 2,
-                    base_delay_ms: 10,
-                    max_delay_ms: 10,
-                },
-                ..RunOptions::default()
-            },
-            ..with_clock(&clock)
-        };
+        let options = with_clock(&clock).with_run(
+            RunOptions::default().with_model_retry(
+                RetryPolicy::default()
+                    .with_max_attempts(2)
+                    .with_base_delay_ms(10)
+                    .with_max_delay_ms(10),
+            ),
+        );
         let agent = DurableAgent::new(
             AgentBuilder::new(model.clone()).build(),
             storage.clone(),

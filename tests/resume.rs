@@ -32,10 +32,7 @@ fn r1() -> RunId {
 }
 
 fn options(clock: Arc<dyn Clock>) -> DurableOptions {
-    DurableOptions {
-        clock,
-        ..DurableOptions::default()
-    }
+    DurableOptions::default().with_clock(clock)
 }
 
 fn durable(agent: Agent, storage: &MemoryStorage) -> DurableAgent<MemoryStorage> {

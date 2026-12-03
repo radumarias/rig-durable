@@ -869,18 +869,17 @@ pub struct World {
 /// The run options of a world: a ticking world's backoff, 40 ticks, is longer than its
 /// lease, 30 ticks.
 pub fn run_options(restart_limit: u32, ticking: bool) -> RunOptions {
-    let mut options = RunOptions {
-        restart_limit,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::default().with_restart_limit(restart_limit);
     if ticking {
-        options.model_retry = RetryPolicy {
-            max_attempts: 3,
-            base_delay_ms: 40,
-            max_delay_ms: 40,
-        };
+        options.with_model_retry(
+            RetryPolicy::default()
+                .with_max_attempts(3)
+                .with_base_delay_ms(40)
+                .with_max_delay_ms(40),
+        )
+    } else {
+        options
     }
-    options
 }
 
 /// The lease of a ticking world, in ticks: renewed every 10.
@@ -899,11 +898,9 @@ impl World {
 
     /// A world on [`KillClock`] whose runs record `run`.
     pub fn with_run(shape: Shape, flaky: bool, run: RunOptions) -> Self {
-        let options = DurableOptions {
-            clock: Arc::new(KillClock::default()),
-            run,
-            ..DurableOptions::default()
-        };
+        let options = DurableOptions::default()
+            .with_clock(Arc::new(KillClock::default()))
+            .with_run(run);
         let journal = Journal::default();
         Self {
             shape,

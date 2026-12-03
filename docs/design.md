@@ -2277,3 +2277,7 @@ design:
 - **The `browser` feature is `opfs` (owner finding 11, pending).** It names its
   backend, `OpfsStorage`, as `sqlite` names `SqliteStorage`. The sections above keep the
   old name where they record what an earlier row did.
+- **The options grow without breaking (owner finding 12, pending).** `DurableOptions`,
+  `RunOptions`, `RetryPolicy` and `RunInput` are `#[non_exhaustive]` and built from
+  `Default` (or `RunInput::new`) with `with_*` setters; `RetryPolicy` is no longer
+  `Copy`.
