@@ -9,7 +9,15 @@ repository = "https://github.com/radumarias/rig-durable"
 readme = "README.md"
 keywords = ["rig", "agent", "durable", "llm", "sqlite"]
 categories = ["asynchronous", "database"]
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = [
+    "src/**",
+    "examples/resume.rs",
+    "examples/common/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
 
 [features]
 # The conformance suite for `Storage` backends, in `rig_durable::conformance`.
@@ -64,3 +72,7 @@ rig-agent = { version = "=0.47.2", default-features = false, features = ["test-u
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3.27.0"
+
+[[example]]
+name = "resume"
+required-features = ["sqlite"]

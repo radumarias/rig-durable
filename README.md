@@ -4,10 +4,70 @@ Durable, crash-and-resume runs for [Rig](https://github.com/0xPlaygrounds/rig) a
 in the style of Pi Durable. Every step of a run is appended to an event log before it
 takes effect; after a restart the run is replayed and continues where it stopped.
 
-Status: pre-release. `DurableAgent` records and drives runs, and resumes a run that a
-crash or a `suspend` stopped. Leases are not renewed yet while a run is driven, so a
-step that outlasts the lease lets a second worker take the run over. See
-[TASKS.md](TASKS.md) for the plan.
+## Quick start
+
+```toml
+[dependencies]
+rig-durable = { version = "0.0.1", features = ["sqlite"] }
+```
+
+Build a Rig agent as usual, wrap it in a `DurableAgent` over a `Storage`, and give each run
+an id of your choice:
+
+```rust
+let durable = DurableAgent::new(agent, SqliteStorage::open("runs.db")?, DurableOptions::default())?;
+let run = RunId::new("chat-1")?;
+
+// Starts the run, or finds it if this id was started with the same input before.
+let response = durable.start(run, RunInput::new("Say hello"), ToolContext::new()).await?;
+println!("{}", response.output());
+```
+
+After a crash, start the process again over the same file and continue what was cut off:
+
+```rust
+for run in durable.open_runs().await? {
+    durable.resume(&run, ToolContext::new()).await?;
+}
+```
+
+The steps in the log are replayed without being run again. A model call that was cut off
+is sent again. A tool call that was cut off is not run again, unless the tool is annotated
+read-only or idempotent: the model is told that it was interrupted and may or may not have
+taken effect. A tool finds the call's `IdempotencyKey` in its `ToolContext`, the same on
+every attempt, to pass to a service that deduplicates.
+
+## Examples
+
+Both use a scripted model, so they run offline and need no key.
+
+- [`examples/resume.rs`](examples/resume.rs), native, `SqliteStorage`: a run is started,
+  the process "crashes" right after a tool with a side effect has run and before its
+  result is logged, and a second process resumes the run. The tool runs once.
+
+  ```sh
+  cargo run --example resume --features sqlite
+  ```
+
+- [`examples/browser`](examples/browser), `wasm32`, `OpfsStorage` (`browser` feature): the
+  same run in a dedicated Web Worker, with the log in the browser's Origin Private File
+  System. `run.mjs` builds it and runs it in headless Chromium; it needs the
+  `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.130 and Playwright (installed in
+  `tests/browser`):
+
+  ```sh
+  node examples/browser/run.mjs
+  ```
+
+The API is documented in the crate docs (`cargo doc --open --features conformance,sqlite`),
+and the design in [docs/design.md](docs/design.md).
+
+## Status
+
+Pre-release. `DurableAgent` records and drives runs, and resumes a run that a crash or a
+`suspend` stopped. Leases are not renewed yet while a run is driven, so a step that
+outlasts the lease lets a second worker take the run over. See [TASKS.md](TASKS.md) for
+the plan.
 
 ## Where the log is kept
 
@@ -19,6 +79,13 @@ step that outlasts the lease lets a second worker take the run over. See
   browser being killed while it writes, with no acknowledged write lost. A power cut
   was not tested and is not promised. Firefox and Safari have not been tested yet.
   Call `navigator.storage.persist()` so that the browser does not evict the data.
+
+## Credits
+
+The design follows [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
+(`@earendil-works/pi-durable`, MIT), a durable agent harness for the Pi coding agent:
+commit the intent, perform the effect, commit the outcome. Thanks to its authors.
+[docs/design.md](docs/design.md), section 16, says what is taken from it and what differs.
 
 ## Licence
 

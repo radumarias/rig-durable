@@ -17,6 +17,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --check
       - run: cargo fmt --check --manifest-path tests/browser/Cargo.toml
+      - run: cargo fmt --check --manifest-path examples/browser/Cargo.toml
 
   clippy:
     runs-on: ubuntu-latest
@@ -39,6 +40,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo test --features conformance,sqlite
+      # The native example: a run is started, interrupted and resumed on a SQLite file.
+      - run: cargo run --example resume --features sqlite
+
+  docs:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps
+      - run: cargo doc --no-deps --features conformance,sqlite
 
   wasm:
     runs-on: ubuntu-latest
@@ -64,7 +78,8 @@ jobs:
       - run: cargo +1.97.1 build --target wasm32-unknown-unknown --features conformance,browser
 
   # The OPFS backend in headless Chromium: the conformance suite in a dedicated worker,
-  # a reload, a browser restart, a second worker refused, and SIGKILL while appending.
+  # a reload, a browser restart, a second worker refused, and SIGKILL while appending. Also
+  # the browser example: built for wasm32 and run in the same browser.
   browser:
     runs-on: ubuntu-latest
     steps:
@@ -72,7 +87,9 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tests/browser
+          workspaces: |
+            tests/browser
+            examples/browser
       # The CLI must be the version that tests/browser/Cargo.toml pins for `wasm-bindgen`.
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - working-directory: tests/browser
@@ -80,7 +97,10 @@ jobs:
           npm install --no-package-lock
           npx playwright install --with-deps chromium
       - run: cargo clippy --manifest-path tests/browser/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --manifest-path examples/browser/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
       - run: node tests/browser/run.mjs
+      # Builds the example for wasm32, binds it and runs it in headless Chromium.
+      - run: node examples/browser/run.mjs
 
   publish-dry-run:
     runs-on: ubuntu-latest

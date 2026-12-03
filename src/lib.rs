@@ -2,19 +2,73 @@
 //!
 //! `rig-durable` wraps a Rig agent so that every step of a run is appended to an event
 //! log before it takes effect. After a restart the run is replayed from the log and
-//! continues where it stopped, and no tool call runs twice.
+//! continues where it stopped, and no tool call with side effects runs twice.
 //!
-//! [`DurableAgent`] drives a Rig agent's runs itself, through Rig's
-//! `AgentRun` state machine: it appends each prompt, model call and tool call to the
-//! run's log as an [`Event`] before acting on it, and each outcome before using it. A tool
-//! finds the call's [`IdempotencyKey`] in its `ToolContext`.
+//! The design follows [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
+//! (`@earendil-works/pi-durable`, by the Pi authors): commit the intent, perform the
+//! effect, commit the outcome. Many thanks to them; `docs/design.md` in the repository
+//! says what is taken from it and what differs.
+//!
+//! # Quick start
+//!
+//! Build a Rig [`Agent`](rig_agent::Agent) as usual, wrap it in a [`DurableAgent`] with a
+//! [`Storage`], and give each run an id of your choice. This one keeps its log in memory
+//! and uses a scripted model, so that it runs offline; use a file-backed storage and a
+//! real model in an application.
+//!
+//! ```
+//! use futures::executor::block_on;
+//! use rig_agent::AgentBuilder;
+//! use rig_agent::test_utils::{MockCompletionModel, MockTurn};
+//! use rig_core::tool::ToolContext;
+//! use rig_durable::{DurableAgent, DurableOptions, MemoryStorage, RunId, RunInput};
+//!
+//! let model = MockCompletionModel::from_turns([MockTurn::text("Hello from a durable run.")]);
+//! let agent = AgentBuilder::new(model).preamble("Be brief.").build();
+//! let durable = DurableAgent::new(agent, MemoryStorage::new(), DurableOptions::default())?;
+//!
+//! let run = RunId::new("chat-1")?;
+//! // Calling `start` again with the same id and input finds the run instead of
+//! // starting another, so a retried call is safe.
+//! let response = block_on(durable.start(run, RunInput::new("Say hello"), ToolContext::new()))?;
+//! assert_eq!(response.output(), "Hello from a durable run.");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! After a crash, start the process again over the same log, list the runs that were
+//! cut off with [`DurableAgent::open_runs`] and continue each with
+//! [`DurableAgent::resume`]. The `resume` example in the repository does this on a SQLite
+//! file, with a tool that crashes the process right after it has done its work, and the
+//! `examples/browser` crate does it in the browser:
+//!
+//! ```text
+//! cargo run --example resume --features sqlite
+//! node examples/browser/run.mjs
+//! ```
+//!
+//! # How a run is made durable
+//!
+//! [`DurableAgent`] drives a Rig agent's runs itself, through Rig's `AgentRun` state
+//! machine: it appends each prompt, model call and tool call to the run's log as an
+//! [`Event`] before acting on it, and each outcome before using it. A tool finds the
+//! call's [`IdempotencyKey`] in its `ToolContext`, the same on every attempt, to pass to
+//! a service that deduplicates.
+//!
+//! A tool call the run stopped during is answered "interrupted, may or may not have taken
+//! effect" and is not run again, unless the tool is annotated as read-only or
+//! idempotent. A model call the run stopped during is sent again with its recorded
+//! request.
+//!
+//! # Where the log is kept
 //!
 //! The log is kept by a [`Storage`]. [`MemoryStorage`] keeps it in memory. With the
-//! `sqlite` feature, on native targets, [`SqliteStorage`] keeps it in a SQLite file. With
+//! `sqlite` feature, on native targets, `SqliteStorage` keeps it in a SQLite file. With
 //! the `browser` feature, on `wasm32` in a dedicated Web Worker, `OpfsStorage` keeps it in
 //! a SQLite file in the browser's Origin Private File System. With the `conformance`
 //! feature, the `conformance` module holds the suite that every [`Storage`] backend must
 //! pass.
+//!
+//! # Starting, resuming and stopping
 //!
 //! [`DurableAgent::start`] and [`DurableAgent::stream`] start a run, or find the run a
 //! retried call started. [`DurableAgent::resume`] and [`DurableAgent::resume_stream`]
