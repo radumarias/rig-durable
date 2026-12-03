@@ -56,7 +56,8 @@
 //! machine: it appends each prompt, model call and tool call to the run's log as an
 //! [`Event`] before acting on it, and each outcome before using it. A tool finds the
 //! call's [`IdempotencyKey`] in its `ToolContext`, the same on every attempt, to pass to
-//! a service that deduplicates.
+//! a service that deduplicates, and a [`FencingToken`], higher in each later take of the
+//! run, to pass to a service that refuses a late effect of an older take.
 //!
 //! A tool call the run stopped during is answered "interrupted, may or may not have taken
 //! effect" and is not run again, unless the tool is annotated as read-only or

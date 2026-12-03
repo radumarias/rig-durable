@@ -441,6 +441,29 @@ fn the_stored_kind_must_match_the_body() {
 }
 
 #[test]
+fn a_start_id_that_is_not_32_lowercase_hex_digits_is_refused() {
+    let Some(Event::RunStarted(started)) = samples().into_iter().next() else {
+        panic!("the first sample is not RunStarted")
+    };
+    assert!(is_start_id(&started.start));
+    for bad in [
+        "",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123",
+        "g123456789abcdef0123456789abcdef",
+    ] {
+        let mut event = started.clone();
+        event.start = bad.to_owned();
+        let stored =
+            StoredEvent::from_new(Seq::new(1), &Event::RunStarted(event).encode(0).unwrap());
+        assert!(
+            matches!(stored.decode(), Err(DecodeError::InvalidStart { start, .. }) if start == bad),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn the_summary_is_read_without_the_outcome() {
     // An outcome that no longer decodes, as after a Rig upgrade that changed its serde.
     let event = stored(

@@ -1379,7 +1379,7 @@ D-08 adds the native SQLite backend, `rig_durable::SqliteStorage` (sections 11, 
 ## 23. Changes made by D-09
 
 D-09 adds the browser backend, `rig_durable::OpfsStorage` (sections 11, 12 and 14),
-behind the `browser` feature. Its choices:
+behind the `browser` feature (renamed `opfs`, section 27). Its choices:
 
 - **Shared code, not a second backend.** `rusqlite` 0.43 builds for `wasm32` on
   `sqlite-wasm-rs`, so the browser backend is D-08's `SqliteStorage` with another way to

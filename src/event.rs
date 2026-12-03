@@ -104,7 +104,7 @@ pub struct RunStarted {
     /// The versions that wrote the run.
     pub versions: Versions,
     /// The run's start id: 32 lowercase hex digits (a random UUID v4 in its simple
-    /// form), drawn when the run starts. It is part of every [`IdempotencyKey`] of the
+    /// form), drawn when the run starts, and checked when the event is decoded. It is part of every [`IdempotencyKey`] of the
     /// run, so that two logs that use the same run id, or a run id started again after
     /// `delete`, give different keys.
     ///
@@ -507,6 +507,14 @@ pub enum DecodeError {
         /// The body's kind.
         body: &'static str,
     },
+    /// A `RunStarted` whose start id is not 32 lowercase hex digits.
+    #[error("event {seq} has the start id {start:?}, not 32 lowercase hex digits")]
+    InvalidStart {
+        /// The event's seq.
+        seq: Seq,
+        /// The start id it holds.
+        start: String,
+    },
     /// The body is not an event of this format. The JSON error is the `source()`.
     #[error("event {seq} does not decode")]
     Json {
@@ -546,6 +554,14 @@ impl Event {
     }
 }
 
+/// Whether `start` is a run's start id: 32 lowercase hex digits.
+pub(crate) fn is_start_id(start: &str) -> bool {
+    start.len() == 32
+        && start
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Checks that this build reads the event's format, without decoding it.
 pub(crate) fn check_format(event: &StoredEvent) -> Result<(), DecodeError> {
     match event.format {
@@ -578,6 +594,14 @@ impl StoredEvent {
                 seq: self.seq,
                 stored: self.kind.clone(),
                 body: event.kind(),
+            });
+        }
+        if let Event::RunStarted(started) = &event
+            && !is_start_id(&started.start)
+        {
+            return Err(DecodeError::InvalidStart {
+                seq: self.seq,
+                start: started.start.clone(),
             });
         }
         Ok(event)

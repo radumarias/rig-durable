@@ -197,7 +197,7 @@ decision is one revert; they stay pending until the owner decides.
 | 6 | Fixed, with `StorageError::backend` |
 | 7 | Fixed; `Event::encode` stays public and says what for |
 | 8 | Accepted |
-| 9 | owner: pending. Implemented as recommended (commit "a random start id in every idempotency key"): `RunStarted.start`, keys `{run}/{start}/{turn}/{index}`, `IdempotencyKey::new`, `#[non_exhaustive]`. A test checks that a retried `start` by another worker keeps the committed start id and refuses another input |
+| 9 | owner: pending. Implemented as recommended (commit "a random start id in every idempotency key"): `RunStarted.start`, keys `{run}/{start}/{turn}/{index}`, `IdempotencyKey::new`, `#[non_exhaustive]`. A test checks that a retried `start` by another worker keeps the committed start id and refuses another input. Decoding a `RunStarted` checks that `start` is 32 lowercase hex digits (`DecodeError::InvalidStart`); the constructors of the key and the token do not check it, and say so |
 | 10 | Fixed: `RunIdError::ControlCharacter`; the header and length notes are on `IdempotencyKey` |
 | 11 | owner: pending. Implemented as recommended (commit "rename the browser feature to opfs") |
 | 12 | owner: pending. Implemented as recommended (commit "non_exhaustive options with setters"); `RetryPolicy` is no longer `Copy` |
@@ -208,7 +208,7 @@ decision is one revert; they stay pending until the owner decides.
 | 17 | Accepted |
 | 18 | Fixed: `runs_are_send` covers `Unpin`, `Send + Sync` of `DurableAgent` over `MemoryStorage` and `Arc<dyn Storage>`, the futures over `Arc<dyn Storage>` and the error types; `sqlite_runs_are_send` covers `SqliteStorage` |
 | 19 | Fixed |
-| 20 | Fixed; the examples, the browser test harness and the README print the chain |
+| 20 | Fixed; the examples, the browser test harness and the README print the chain, and so does a message recorded in the log: a run that ends because an event cannot be recorded keeps the whole cause, serde's error included, in its `RunFailure.message` |
 | 21 | Fixed |
 | 22 | Accepted |
 | 23 | Accepted |
@@ -229,7 +229,12 @@ decision is one revert; they stay pending until the owner decides.
 ## Owner decisions
 
 The coordinator implements the recommendation while the owner decides; each owner change
-is its own commit, so that it can be reverted.
+is its own commit, so that it can be reverted:
+
+- #12 (`ec54c8a`) and #11 (`e49c520`) each revert alone. #11 conflicts only in the
+  bullets of the design note's section 27.
+- #9 reverts as two separate reverts: first `4dfc2c5` (the fencing token, which needs
+  `start`), then `d1082af`. Both at once with `--no-commit` conflict in the code.
 
 | # | Decision | Recommendation | Status |
 |---|---|---|---|

@@ -168,7 +168,8 @@ pub struct IdempotencyKey {
 
 impl IdempotencyKey {
     /// The key of call `index` of the reply of `turn`, in the run `run` started as
-    /// `start`. For tests of tools: the driver gives every call its key.
+    /// `start`. For tests of tools: the driver gives every call its key. `start` is not
+    /// checked; the driver's is always 32 lowercase hex digits.
     pub fn new(run: RunId, start: impl Into<String>, turn: u32, index: u32) -> Self {
         Self {
             run,
@@ -232,7 +233,8 @@ pub struct FencingToken {
 
 impl FencingToken {
     /// The token of the take at `epoch` of the run `run` started as `start`. For tests of
-    /// tools: the driver gives every call its token.
+    /// tools: the driver gives every call its token. `start` is not checked; the
+    /// driver's is always 32 lowercase hex digits.
     pub fn new(run: RunId, start: impl Into<String>, epoch: u64) -> Self {
         Self {
             run,

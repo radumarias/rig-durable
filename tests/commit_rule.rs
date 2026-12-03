@@ -335,6 +335,12 @@ fn an_outcome_that_cannot_be_read_back_ends_the_run_unwritten() {
             "{}",
             failure.message
         );
+        // The serde error, a source of the decode error, is in the message.
+        assert!(
+            failure.message.contains("recursion limit exceeded"),
+            "{}",
+            failure.message
+        );
         assert_eq!(model.request_count(), 1);
 
         // Every stored event decodes. The tool ran but its result was never written, so
@@ -360,6 +366,11 @@ fn an_outcome_that_cannot_be_read_back_ends_the_run_unwritten() {
                 .contains("It may or may not have taken effect")
         }));
         assert_eq!(storage.appends(), 5);
+        // And so is it in the recorded failure.
+        let Event::RunFinished(finished) = &events[5] else {
+            unreachable!()
+        };
+        assert!(matches!(&finished.outcome, Err(recorded) if recorded.message == failure.message));
     });
 }
 

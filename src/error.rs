@@ -154,6 +154,19 @@ pub enum BuildError {
     DynamicContext(Vec<HandlerKey>),
 }
 
+/// `error`'s message, then the message of each of its sources, joined by ": ": the whole
+/// cause as one line, for a message recorded in the log.
+pub(crate) fn chain(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
+}
+
 /// The run's failure for an error of Rig's machine. `MaxTurns` and `Cancelled` keep the
 /// history they carry.
 pub(crate) fn failure_of(error: PromptError) -> RunFailure {
