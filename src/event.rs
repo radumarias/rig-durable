@@ -1,0 +1,507 @@
+//! The events of a run's log, their encoding and the log format (design note, sections
+//! 4 and 13).
+//!
+//! Every event is one JSON object, tagged with its kind under `"type"`. Rig types inside
+//! events are stored with Rig's own serde. This crate's structs refuse unknown fields,
+//! and every change to them raises [`LOG_FORMAT`].
+
+use std::collections::BTreeMap;
+
+use rig_agent::run::streamed::StreamedTurn;
+use rig_agent::run::{ModelTurn, PreparedRequest, PromptResponse, RunSpec};
+use rig_core::completion::{FinishReason, Message, ModelRef, ResponseIdentity, Usage};
+use rig_core::error::ErrorReport;
+use rig_core::message::CallId;
+use rig_core::tool::ToolResult;
+use serde::{Deserialize, Serialize};
+
+use crate::id::Seq;
+use crate::storage::{NewEvent, StoredEvent};
+
+/// The format this build writes, stored on every event. It changes whenever one of this
+/// crate's event structs changes in any way.
+pub const LOG_FORMAT: u16 = 1;
+
+/// The exact `rig-agent` version this build pins, recorded in [`Versions`].
+pub const RIG_AGENT_VERSION: &str = "0.47.2";
+
+/// The stored kind of each event: its `"type"` tag and [`Event::kind`].
+pub mod kind {
+    /// [`Event::RunStarted`](crate::Event::RunStarted).
+    pub const RUN_STARTED: &str = "run_started";
+    /// [`Event::RunResumed`](crate::Event::RunResumed).
+    pub const RUN_RESUMED: &str = "run_resumed";
+    /// [`Event::RunSuspended`](crate::Event::RunSuspended).
+    pub const RUN_SUSPENDED: &str = "run_suspended";
+    /// [`Event::ModelCallStarted`](crate::Event::ModelCallStarted).
+    pub const MODEL_CALL_STARTED: &str = "model_call_started";
+    /// [`Event::ModelCallFinished`](crate::Event::ModelCallFinished).
+    pub const MODEL_CALL_FINISHED: &str = "model_call_finished";
+    /// [`Event::ModelCallInterrupted`](crate::Event::ModelCallInterrupted).
+    pub const MODEL_CALL_INTERRUPTED: &str = "model_call_interrupted";
+    /// [`Event::ToolCallStarted`](crate::Event::ToolCallStarted).
+    pub const TOOL_CALL_STARTED: &str = "tool_call_started";
+    /// [`Event::ToolCallFinished`](crate::Event::ToolCallFinished).
+    pub const TOOL_CALL_FINISHED: &str = "tool_call_finished";
+    /// [`Event::ToolCallInterrupted`](crate::Event::ToolCallInterrupted).
+    pub const TOOL_CALL_INTERRUPTED: &str = "tool_call_interrupted";
+    /// [`Event::RunFinished`](crate::Event::RunFinished).
+    pub const RUN_FINISHED: &str = "run_finished";
+}
+
+/// One entry of a run's log.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// The first event of every run.
+    RunStarted(RunStarted),
+    /// Written first by every driver that takes over a run with no `RunFinished`.
+    RunResumed(RunResumed),
+    /// Written last by `suspend`: the run was stopped on purpose.
+    RunSuspended(RunSuspended),
+    /// The intent of a model call.
+    ModelCallStarted(ModelCallStarted),
+    /// The model call returned.
+    ModelCallFinished(ModelCallFinished),
+    /// Closes a model call that did not return.
+    ModelCallInterrupted(ModelCallInterrupted),
+    /// The intent of a tool call.
+    ToolCallStarted(ToolCallStarted),
+    /// The tool call returned.
+    ToolCallFinished(ToolCallFinished),
+    /// Closes a tool call that did not return, or that was never run.
+    ToolCallInterrupted(ToolCallInterrupted),
+    /// The last event of a finished run.
+    RunFinished(RunFinished),
+}
+
+/// The first event of every run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunStarted {
+    /// The run's prompt.
+    pub prompt: Message,
+    /// The history the run was given.
+    pub history: Vec<Message>,
+    /// The run's own copy of the spec: authoritative on resume.
+    pub spec: RunSpec,
+    /// Everything that steers the driver's decisions.
+    pub options: RunOptions,
+    /// Every model call of the run goes to it.
+    pub model: ModelRef,
+    /// The versions that wrote the run.
+    pub versions: Versions,
+}
+
+/// The versions that wrote a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Versions {
+    /// This crate's version.
+    pub rig_durable: String,
+    /// The exact `rig-agent` version this build pins.
+    pub rig_agent: String,
+    /// `rig_agent::run::RUN_FORMAT`.
+    pub rig_run_format: u32,
+}
+
+impl Versions {
+    /// The versions of this build.
+    pub fn current() -> Self {
+        Self {
+            rig_durable: env!("CARGO_PKG_VERSION").to_owned(),
+            rig_agent: RIG_AGENT_VERSION.to_owned(),
+            rig_run_format: rig_agent::run::RUN_FORMAT,
+        }
+    }
+}
+
+/// Everything that steers decisions, recorded so that every resume of the run decides
+/// the same way, whatever the host's options are by then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOptions {
+    /// Restarts in a row, with no committed outcome between them, that end the run.
+    pub restart_limit: u32,
+    /// For model errors Rig marks retryable.
+    pub model_retry: RetryPolicy,
+    /// Replay class overrides, by tool name.
+    pub tool_replay: BTreeMap<String, ToolReplay>,
+}
+
+impl Default for RunOptions {
+    /// `restart_limit` 5, the default [`RetryPolicy`], no overrides.
+    fn default() -> Self {
+        Self {
+            restart_limit: 5,
+            model_retry: RetryPolicy::default(),
+            tool_replay: BTreeMap::new(),
+        }
+    }
+}
+
+/// How a model call that failed with a retryable error is tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPolicy {
+    /// Failed attempts of one turn after which the run ends.
+    pub max_attempts: u32,
+    /// The wait after the first failed attempt; it doubles after each.
+    pub base_delay_ms: u64,
+    /// The longest wait.
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    /// 3 attempts, waits from 1 s up to 30 s.
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay_ms: 1_000,
+            max_delay_ms: 30_000,
+        }
+    }
+}
+
+/// Written first by every driver that takes over a run with no `RunFinished`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunResumed {
+    /// The lease owner that took the run.
+    pub owner: String,
+    /// The lease epoch of the take.
+    pub epoch: u64,
+}
+
+/// Written last by `suspend`: the run was stopped on purpose.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSuspended {}
+
+/// The intent of a model call.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCallStarted {
+    /// `AgentRunStep::CallModel.turn`.
+    pub turn: u32,
+    /// 1, 2, ... within the turn.
+    pub attempt: u32,
+    /// The model the call goes to.
+    pub model: ModelRef,
+    /// The exact request. `Some` on attempt 1; `None` on a later attempt, which sends
+    /// attempt 1's request again.
+    pub request: Option<PreparedRequest>,
+}
+
+/// The model call returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCallFinished {
+    /// The call's turn.
+    pub turn: u32,
+    /// The call's attempt.
+    pub attempt: u32,
+    /// What the call returned.
+    pub outcome: ModelOutcome,
+}
+
+/// What a model call returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelOutcome {
+    /// A whole reply, fed to `AgentRun::model_response`.
+    Answered(ModelTurn),
+    /// A streamed reply, fed to `record_streamed_completion_call`, then `streamed_turn`.
+    Streamed(StreamedAnswer),
+    /// The call returned an error.
+    Failed(ErrorReport),
+}
+
+/// A streamed reply, as the stream assembled it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamedAnswer {
+    /// The reply's token usage.
+    pub usage: Usage,
+    /// The response and transport ids the reply reported.
+    pub identity: ResponseIdentity,
+    /// Why the reply ended, when the provider said.
+    pub finish_reason: Option<FinishReason>,
+    /// The provider's own response document.
+    pub raw: serde_json::Value,
+    /// The assembled turn; carries `cut_off`.
+    pub turn: StreamedTurn,
+}
+
+/// Closes a model call that did not return: the process stopped during it (written by
+/// resume), or `suspend` stopped it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCallInterrupted {
+    /// The call's turn.
+    pub turn: u32,
+    /// The call's attempt.
+    pub attempt: u32,
+}
+
+/// The intent of a tool call.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallStarted {
+    /// The turn of the reply that made the call.
+    pub turn: u32,
+    /// Position of the call in the `CallTools` list.
+    pub index: u32,
+    /// 1, 2, ... within the call.
+    pub attempt: u32,
+    /// The provider's call id (not unique within a reply).
+    pub call_id: CallId,
+    /// The tool's name.
+    pub name: String,
+    /// Raw JSON arguments, as dispatched.
+    pub args: String,
+    /// Decided at attempt 1, never changed after.
+    pub replay: ToolReplay,
+}
+
+/// The tool call returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallFinished {
+    /// The call's turn.
+    pub turn: u32,
+    /// The call's index.
+    pub index: u32,
+    /// The call's attempt.
+    pub attempt: u32,
+    /// What the call returned.
+    pub outcome: ToolOutcome,
+}
+
+/// What a tool call returned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    /// What the model is told: the tool's result, or the failed result made of a
+    /// dispatch error.
+    Returned(ToolResult),
+    /// A dispatch error that ends the run. `RunFinished` follows in the same
+    /// transaction.
+    Fatal(ErrorReport),
+}
+
+/// Closes a tool call that did not return, or that was never run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallInterrupted {
+    /// The call's turn.
+    pub turn: u32,
+    /// The call's index.
+    pub index: u32,
+    /// The call's attempt.
+    pub attempt: u32,
+    /// `Some`: the call is answered with this result and never run again.
+    /// `None`: it runs again; attempt + 1's `ToolCallStarted` is in the same transaction.
+    pub answer: Option<ToolResult>,
+}
+
+/// Whether a tool call may run again after a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolReplay {
+    /// Runs again, with the same idempotency key.
+    Safe,
+    /// Answered "interrupted" and never run again.
+    Unsafe,
+}
+
+/// The last event of a finished run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunFinished {
+    /// No Rig types: readable after any Rig upgrade, with
+    /// [`StoredEvent::decode_summary`].
+    pub summary: RunSummary,
+    /// The run's answer or why it failed.
+    pub outcome: Result<PromptResponse, RunFailure>,
+}
+
+/// What a finished run gave, without Rig types.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSummary {
+    /// Whether the run answered.
+    pub ok: bool,
+    /// The answer's text, or the failure's message.
+    pub text: String,
+    /// Input tokens of the whole run, when reported.
+    pub input_tokens: Option<u64>,
+    /// Output tokens of the whole run, when reported.
+    pub output_tokens: Option<u64>,
+}
+
+/// Why a run failed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunFailure {
+    /// The class of failure.
+    pub kind: FailureKind,
+    /// What happened.
+    pub message: String,
+    /// The run's history when it failed, from `PromptError::MaxTurns` and `Cancelled`,
+    /// so that a chat can go on from it. Empty when Rig gives none.
+    pub history: Vec<Message>,
+}
+
+/// The class of a run's failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// A model call failed.
+    Model,
+    /// The run used up its turns.
+    MaxTurns,
+    /// The model made a tool call the run's policy fails on.
+    InvalidToolCall,
+    /// The answer does not fit the output schema.
+    OutputSchema,
+    /// A tool dispatch error ended the run.
+    ToolDispatch,
+    /// The run was cancelled.
+    Cancelled,
+    /// Too many restarts in a row.
+    RestartLimit,
+    /// The host abandoned the run.
+    Abandoned,
+    /// Anything else.
+    Other,
+}
+
+/// Why a stored event does not decode.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    /// The event was written by a newer build. The run is refused and left untouched.
+    #[error("event {seq} has log format {format}; this build reads up to {LOG_FORMAT}")]
+    TooNew {
+        /// The event's seq.
+        seq: Seq,
+        /// The event's format.
+        format: u16,
+    },
+    /// The event's format is one no build writes.
+    #[error("event {seq} has log format {format}, which no build writes")]
+    UnknownFormat {
+        /// The event's seq.
+        seq: Seq,
+        /// The event's format.
+        format: u16,
+    },
+    /// The stored kind and the body's `"type"` differ.
+    #[error("event {seq} is stored as `{stored}` but its body is `{body}`")]
+    KindMismatch {
+        /// The event's seq.
+        seq: Seq,
+        /// The stored kind.
+        stored: String,
+        /// The body's kind.
+        body: &'static str,
+    },
+    /// The body is not an event of this format.
+    #[error("event {seq} does not decode: {source}")]
+    Json {
+        /// The event's seq.
+        seq: Seq,
+        /// The JSON error.
+        source: serde_json::Error,
+    },
+}
+
+impl Event {
+    /// The event's kind: its `"type"` tag, one of the names in [`kind`].
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::RunStarted(_) => kind::RUN_STARTED,
+            Event::RunResumed(_) => kind::RUN_RESUMED,
+            Event::RunSuspended(_) => kind::RUN_SUSPENDED,
+            Event::ModelCallStarted(_) => kind::MODEL_CALL_STARTED,
+            Event::ModelCallFinished(_) => kind::MODEL_CALL_FINISHED,
+            Event::ModelCallInterrupted(_) => kind::MODEL_CALL_INTERRUPTED,
+            Event::ToolCallStarted(_) => kind::TOOL_CALL_STARTED,
+            Event::ToolCallFinished(_) => kind::TOOL_CALL_FINISHED,
+            Event::ToolCallInterrupted(_) => kind::TOOL_CALL_INTERRUPTED,
+            Event::RunFinished(_) => kind::RUN_FINISHED,
+        }
+    }
+
+    /// Encodes the event in [`LOG_FORMAT`], stamped with `at_ms`.
+    pub fn encode(&self, at_ms: u64) -> Result<NewEvent, serde_json::Error> {
+        Ok(NewEvent {
+            format: LOG_FORMAT,
+            kind: self.kind(),
+            at_ms,
+            body: serde_json::to_string(self)?,
+        })
+    }
+}
+
+/// Checks that this build reads the event's format, without decoding it.
+pub fn check_format(event: &StoredEvent) -> Result<(), DecodeError> {
+    match event.format {
+        0 => Err(DecodeError::UnknownFormat {
+            seq: event.seq,
+            format: event.format,
+        }),
+        f if f > LOG_FORMAT => Err(DecodeError::TooNew {
+            seq: event.seq,
+            format: event.format,
+        }),
+        _ => Ok(()),
+    }
+}
+
+impl StoredEvent {
+    /// Decodes the event. An event of an older format is upcast to the current structs;
+    /// one of a newer format is refused with [`DecodeError::TooNew`].
+    pub fn decode(&self) -> Result<Event, DecodeError> {
+        check_format(self)?;
+        // Only format 1 exists. An older format is decoded with its own structs and
+        // upcast here, one version at a time.
+        let event: Event =
+            serde_json::from_str(&self.body).map_err(|source| DecodeError::Json {
+                seq: self.seq,
+                source,
+            })?;
+        if event.kind() != self.kind {
+            return Err(DecodeError::KindMismatch {
+                seq: self.seq,
+                stored: self.kind.clone(),
+                body: event.kind(),
+            });
+        }
+        Ok(event)
+    }
+
+    /// The summary of a `RunFinished`, read without decoding its outcome, which holds
+    /// Rig types. `None` for any other kind.
+    pub fn decode_summary(&self) -> Result<Option<RunSummary>, DecodeError> {
+        if self.kind != kind::RUN_FINISHED {
+            return Ok(None);
+        }
+        check_format(self)?;
+
+        #[derive(Deserialize)]
+        struct SummaryOnly {
+            summary: RunSummary,
+        }
+
+        let only: SummaryOnly =
+            serde_json::from_str(&self.body).map_err(|source| DecodeError::Json {
+                seq: self.seq,
+                source,
+            })?;
+        Ok(Some(only.summary))
+    }
+}
+
+#[cfg(test)]
+mod tests;
