@@ -3,7 +3,8 @@
 This note fixes the design that rows D-03 to D-09 build. It covers the events, the rule
 that an event is committed before its effect happens, replay, idempotency keys for tool
 calls, leases, log versioning, how Rig is wrapped without a fork, and the async model on
-Wasm. It ends with what is taken from Pi Durable and what differs.
+Wasm. It ends with what is taken from Pi Durable and what differs, the decisions left to
+the owner, and the review of this note.
 
 Sources read for this note, on 2026-12-03:
 
@@ -27,16 +28,21 @@ ones before it. Each run has its own append-only event log.
 
 The crate promises three things:
 
-1. **Nothing is lost by a crash.** Every model answer and every tool result is in the log
-   before anything is done with it. After a restart, `resume` rebuilds the run from its
-   log and continues from where it stopped.
+1. **Nothing committed is lost.** Every model answer and every tool result is in the
+   log before anything is done with it. After a restart, `resume` rebuilds the run from
+   its log and continues from where it stopped. Two things never reach the log and are
+   lost in a crash: streamed text shown as provisional (section 5), and the result of an
+   `Unsafe` tool that returned just before the crash, before its result was committed
+   (section 10).
 2. **A tool with side effects is started at most once per call.** A tool call is
    started again after a crash only if the tool is declared safe to run again
    (section 7). Every other interrupted call is answered "interrupted, may or may not
    have taken effect" and is never run a second time. This holds even when two workers
-   race for one run (section 11).
+   race for one run, and it does not depend on clocks or lease timing (section 11).
 3. **Replay is exact or it stops.** A resumed run either reaches exactly the state the
-   log describes or stops with a divergence error. It never guesses.
+   log describes or stops with a divergence error. It never guesses. At every model
+   call the history the machine rebuilt is compared with the history the log recorded
+   (section 6).
 
 "Exactly once" in the task plan means promise 2: at most once for a tool that is not
 safe to repeat, and for a safe tool, possibly again but with the same idempotency key.
@@ -56,8 +62,9 @@ on the facade, which pulls in an HTTP client and a CLI by default.
 - `rig_agent::run::AgentRun` is a serializable state machine that does no I/O. A driver
   calls `next_step()` and acts on the `AgentRunStep` it returns: `CallModel { prompt,
   history, turn }`, `CallTools { calls }` or `Done(PromptResponse)`. It feeds results
-  back with `model_response(ModelTurn)` and `answer(ToolAnswer)`. `rig-agent`'s README
-  names hosts that drive runs themselves (an ECS schedule, a job system) as users of it.
+  back with `model_response(ModelTurn)` (or the streamed pair of section 5) and
+  `answer(ToolAnswer)`. `rig-agent`'s README names hosts that drive runs themselves
+  (an ECS schedule, a job system) as users of it.
 - The stock driver (`AgentRunner`, behind `Agent::prompt`) runs that machine, runs the
   agent's hooks (`AgentHook`), and dispatches every effect through a handler table
   (`rig_agent::handlers::Handlers`).
@@ -72,22 +79,31 @@ only public Rig API. The Rig items it uses:
 | `Agent::run_spec() -> RunSpec` | Recorded in `RunStarted`; the run is built from it |
 | `AgentRun::from_spec(&spec, prompt, history)` | Builds the machine, live and on replay |
 | `AgentRun::next_step()` | The only source of what to do next |
+| `Agent::tool_definitions(query)` | The tools offered for a turn. `query` is the one Rig's own driver uses: the prompt's `Message::rag_text()`, else that of the latest history message that has one |
 | `run::prepare_request(spec, capabilities, prompt, history, tools, output_tool, None)` | Builds the request for a model call (pure) |
-| `Agent::tool_definitions(Some(prompt))` | The tools offered for a turn |
 | `AgentRun::advertise_tools(turn, defs)`, `set_previous_model(label)` | Called before each model answer is fed, live and on replay |
-| `Agent::handlers().bind(agent.model_key())` → `ModelHandle::call` / `Handlers::dispatch_stream` | Sends the model call through the agent's handler table |
-| `ModelTurn::from_policy(&response, prepared.policy)` | What is recorded and fed back |
-| `AgentRun::model_response(turn) -> ModelTurnOutcome` | Feeds an answer; `NeedsResolution` is settled with `resolve_unhandled_invalid_tool_call()` |
+| `Agent::handlers().bind(agent.model_key())` → `ModelHandle` | The run's model. Its `label()` must equal the label recorded in `RunStarted` |
+| `ModelHandle::call` → `ModelTurn::from_policy(&response, prepared.policy)` → `AgentRun::model_response` | An unstreamed model call |
+| `ModelHandle::stream` → `run::streamed::StreamedTurnAssembler` → `AgentRun::record_streamed_completion_call` and `AgentRun::streamed_turn` | A streamed model call (section 5) |
+| `ModelTurnOutcome::NeedsResolution` | Settled with `resolve_unhandled_invalid_tool_call()`, repeated until the outcome is `Continue` or `TurnRetried` |
 | `PendingToolCall::{Execute(ExecCall), Malformed(MalformedCall)}` | `ExecCall` is run; `MalformedCall::answer(None)` answers without running |
-| `Agent::tool_server_handle().snapshot().get(name).key()` → `Handlers::bind(key)` → `ToolHandle::call(name, args, ToolContext)` | Runs a tool through the handler table |
+| `Agent::tool_server_handle().snapshot_with_dynamic(&names)` → `ToolCatalog::get(name)` → `RegisteredTool::key()` → `Handlers::bind(key)` → `ToolHandle::call(name, args, ToolContext)` | Runs a tool through the handler table. `names` are the tools of the turn's recorded request; `snapshot()` alone would miss retrieved tools. Rig's own driver does the same on resume |
 | `ToolContext::insert::<IdempotencyKey>(..)` | Gives the tool its idempotency key |
 | `ToolDefinition::annotations` (`read_only_hint`, `idempotent_hint`) | Decides whether a tool may run again after a crash |
 | `ExecCall::answer(ToolResult)` → `AgentRun::answer` | Feeds a tool result |
-| `rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync, WasmBoxedFuture, sleep}`, `rig_core::now_ms()` | The async bounds, the timer and the clock on both targets |
+| `rig_core::json_utils::to_canonical_string` | Compares JSON on replay (section 6) |
+| `rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync, WasmBoxedFuture, sleep}`, `rig_core::now_ms()` | The async bounds, and the default timer and clock, on both targets |
 
 Because effects go through the agent's `Handlers`, Rig's handler layers
 (`ErasedHandler::layered`, for example an approval gate) and a `Recorder` installed with
 `Handlers::record_to` still see every model and tool call.
+
+`rig-core` and `rig-agent` are pinned to an exact version (`=0.47.2`). The driver
+protocol of `AgentRun` changes between Rig releases (`advertise_tools` and
+`set_previous_model` are recent, and `RUN_FORMAT` is already 7). D-05 therefore has a
+differential test: one scripted model and one set of tools, run through `Agent::prompt`
+and through `DurableAgent`, streamed and unstreamed, must give equal `PromptResponse`s.
+A Rig upgrade must pass it.
 
 ### 2.3 Why not the other ways in
 
@@ -107,6 +123,19 @@ Each of these was checked in the 0.47.2 source and rejected:
   the registration its turn's tool catalog pinned, not on the table entry, so a wrapped
   table entry never sees the tool calls. A tool registry also re-registers its tools in
   every attached table when the tools change, which would remove the wrappers.
+- **Wrapping the effects the stock driver pins, and replaying by running it again.**
+  This is possible with public API: register a wrapping model handler with
+  `Handlers::register_erased(model_key, ..)`, and build each tool's registration with
+  `RegisteredTool::from_handler(..)` around a wrapper, so that the catalog pins the
+  wrapper. The stock driver then runs unchanged, with hooks, dynamic context, memory,
+  its streaming assembler and its telemetry, and each wrapper commits an intent before it
+  passes the call on. Replay runs the whole stock driver again from the start, the
+  wrappers answering from the log. Rejected because replay would then be exact only if
+  every hook and the driver itself make the same choices again, which nothing checks;
+  effects could be matched to the log only by the order of their dispatch; there is no
+  turn and index at the handler, so no stable idempotency key; and the memory save is a
+  side effect outside the handlers that every replay makes again. It stays the way to
+  support hooks if the upstream changes of section 2.4 never come.
 
 `rig-cassette`, Rig's own record and replay crate, records after the fact and replays
 for tests. It is prior art for the shape of a recorded effect (`EffectRecord`) but not a
@@ -114,7 +143,7 @@ write-ahead log.
 
 ### 2.4 What this costs, and what would need Rig changes
 
-The stock driver does three things that an outside driver cannot do with public API:
+The stock driver does things that an outside driver cannot do, or loses, with public API:
 
 1. **Hooks.** `AgentHook`s run only inside the stock driver. An outside driver cannot
    run a `HookStack`, because `HookContext::new` is crate-private, and `Agent` does not
@@ -124,44 +153,69 @@ The stock driver does three things that an outside driver cannot do with public 
 2. **Dynamic context** (`AgentBuilder::dynamic_context`, retrieval that adds documents
    to each request). The stock driver does it in a crate-private function. v0 refuses an
    agent that has it: those are the `Retrieve` entries of `Agent::required_row()` that
-   are not in `ToolServerHandle::retrieval_keys()`. Retrieved tools are supported,
-   because `Agent::tool_definitions` does that retrieval publicly and the result is
-   recorded in the request.
+   are not in `ToolServerHandle::retrieval_keys()`. Retrieved tools are supported:
+   `Agent::tool_definitions` does that retrieval publicly, the result is recorded in the
+   request, and the tools are resolved with `snapshot_with_dynamic` (section 2.2).
 3. **Conversation memory** (`AgentBuilder::memory`). The stock driver loads and saves a
    rig-memory store. `Agent` does not expose it, so v0 cannot detect it: rig-durable
    ignores it, and the caller passes history explicitly. The README must say so.
+4. **Structured output on a model that rejects a forced tool choice.** The stock driver
+   then drops the force (`unforce_output_tool`, crate-private). That function is pure,
+   about 30 lines, over the public `RunSpec` and `ProviderCapabilities`. rig-durable
+   carries a copy, and the differential test of section 2.2 keeps it in step.
+5. **The inbound tool context.** The stock runner takes one per run
+   (`AgentRunner::tool_context`). `DurableAgent::start` and `resume` take it as a
+   parameter. It is never recorded, as it may hold credentials, so the host gives it
+   again after a restart.
+6. **Lost:** the stock driver's GenAI telemetry spans, model routes and runner
+   overrides. The retrieval for retrieved tools runs inline on the registry's handlers
+   (`ToolServerHandle::tool_defs`), where the stock driver dispatches it through the
+   handler table, so a `Recorder` does not see it.
 
-None of this needs a fork for v0. Two small additive upstream changes would lift limits
-1 and 2: a public `HookContext` constructor with an `Agent::hooks()` accessor, and a
-public per-turn request preparation that includes dynamic context. If hooks are
-supported later, every hook decision that changes the run (a request patch, a model
-choice, an invalid-call resolution, a turn retry) must be recorded as an event, so that
-replay does not depend on hooks being deterministic.
+None of this needs a fork for v0. Small additive upstream changes would lift limits 1,
+2 and 4: a public `HookContext` constructor with an `Agent::hooks()` accessor, a public
+per-turn request preparation that includes dynamic context, and a public
+`unforce_output_tool`. If hooks are supported later, every hook decision that changes
+the run (a request patch, a model choice, an invalid-call resolution, a turn retry) must
+be recorded as an event, so that replay does not depend on hooks being deterministic.
 
 ### 2.5 The surface D-05 builds
 
 ```rust
 pub struct DurableOptions {
-    pub owner: String,       // lease owner id (section 11)
-    pub lease_ttl_ms: u64,   // default 30_000
-    pub run: RunOptions,     // copied into each new run's RunStarted (section 4)
+    pub owner: Option<String>,    // lease owner id; None: a fresh id per process (section 11)
+    pub reclaim_own_leases: bool, // default false (section 11)
+    pub lease_ttl_ms: u64,        // default 30_000
+    pub clock: Arc<dyn Clock>,    // default: rig_core::now_ms and wasm_compat::sleep
+    pub run: RunOptions,          // copied into each new run's RunStarted (section 4)
 }
+
+pub trait Clock: WasmCompatSend + WasmCompatSync {
+    fn now_ms(&self) -> u64;
+    fn sleep(&self, ms: u64) -> WasmBoxedFuture<'static, ()>;
+}
+
+pub struct RunInput { pub prompt: Message, pub history: Vec<Message> }
 
 impl<S: Storage> DurableAgent<S> {
     /// Refuses an agent with hooks or dynamic context (section 2.4).
     pub fn new(agent: rig_agent::Agent, storage: S, options: DurableOptions) -> Result<Self, BuildError>;
-    /// Starts run `id`. If its log exists with the same prompt, resumes it instead;
-    /// with another prompt, fails with `RunError::RunIdReused`.
-    pub async fn start(&self, id: RunId, prompt: impl Into<Message>, history: Vec<Message>)
+    /// Starts run `id`. If its log exists with the same prompt and history, resumes it
+    /// instead; with another input, fails with `RunError::RunIdReused`.
+    pub async fn start(&self, id: RunId, input: RunInput, context: ToolContext)
         -> Result<PromptResponse, RunError>;
-    pub async fn resume(&self, id: &RunId) -> Result<PromptResponse, RunError>;
-    /// `start` that also yields provisional text deltas and each committed event.
-    pub fn stream(&self, id: RunId, prompt: impl Into<Message>, history: Vec<Message>)
-        -> impl Stream<Item = Result<Progress, RunError>>;
+    pub async fn resume(&self, id: &RunId, context: ToolContext) -> Result<PromptResponse, RunError>;
+    /// `start` with the model's text streamed. The steps replayed from the log yield one
+    /// `Progress::Replayed { through: Seq }`; after it come provisional text deltas and
+    /// each event as it is committed.
+    pub fn stream(&self, id: RunId, input: RunInput, context: ToolContext)
+        -> impl Stream<Item = Result<Progress, RunError>> + WasmCompatSend;
     /// Stops a run being driven in this process, cleanly (section 14).
     pub async fn suspend(&self, id: &RunId) -> Result<(), RunError>;
     /// Ends a run that cannot go on: appends `RunFinished` with `Abandoned`.
     pub async fn abandon(&self, id: &RunId, reason: String) -> Result<(), RunError>;
+    /// Deletes a finished run's events (section 12).
+    pub async fn delete(&self, id: &RunId) -> Result<(), RunError>;
     /// Runs without `RunFinished`, for the host to resume at start-up.
     pub async fn open_runs(&self) -> Result<Vec<RunId>, RunError>;
 }
@@ -175,6 +229,7 @@ agent that uses tools needs at least two.
 ```rust
 /// Names one run. Chosen by the caller, so that a retried "start" finds the same run.
 /// 1 to 128 bytes, no '/'.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RunId(String);
 
 /// Position of an event in its run's log: 1, 2, 3, ... with no gaps.
@@ -183,18 +238,24 @@ pub struct Seq(u64);
 
 /// Given to every tool call, and the same for every attempt of that call.
 /// Display form: "{run}/{turn}/{index}".
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IdempotencyKey {
     pub run: RunId,
     pub turn: u32,  // AgentRunStep::CallModel.turn of the reply that made the call
-    pub index: u32, // position of the call in that turn's CallTools list
+    pub index: u32, // position of the call in the CallTools list of one next_step()
 }
-impl rig_core::tool::ContextValue for IdempotencyKey {
+impl rig_core::tool::ContextValue for IdempotencyKey { // requires Serialize + DeserializeOwned
     const KEY: &'static str = "rig_durable.idempotency_key";
 }
 ```
 
 The index, not the provider's call id, names a call: Rig documents that calls in one
-reply may share an id.
+reply may share an id. Rig's own turn and index for a call are private fields of
+`ExecCall`, so the index is the call's position in the `CallTools` list. That position is
+stable only because the driver answers every call of the list before it calls
+`next_step()` again: called in the middle of a batch, `next_step()` returns only the
+calls still pending, and the positions shift. This holds for parallel tool calls too
+(section 17): one `next_step()` per batch.
 
 ## 4. Events
 
@@ -205,10 +266,14 @@ One enum, serialised as JSON with serde. Every event struct has
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     RunStarted(RunStarted),
+    RunResumed(RunResumed),
+    RunSuspended(RunSuspended),
     ModelCallStarted(ModelCallStarted),
     ModelCallFinished(ModelCallFinished),
+    ModelCallInterrupted(ModelCallInterrupted),
     ToolCallStarted(ToolCallStarted),
     ToolCallFinished(ToolCallFinished),
+    ToolCallInterrupted(ToolCallInterrupted),
     RunFinished(RunFinished),
 }
 
@@ -217,17 +282,29 @@ pub struct RunStarted {
     pub history: Vec<rig_core::completion::Message>,
     pub spec: rig_agent::run::RunSpec,  // the run's own copy: authoritative on resume
     pub options: RunOptions,
-    pub model: rig_core::completion::ModelRef, // the default model's label
-    pub rig_run_format: u32,            // rig_agent::run::RUN_FORMAT when the run began
+    pub model: rig_core::completion::ModelRef, // every model call of the run goes to it
+    pub versions: Versions,
+}
+pub struct Versions {
+    pub rig_durable: String,   // this crate's version
+    pub rig_agent: String,     // the exact rig-agent version this build pins
+    pub rig_run_format: u32,   // rig_agent::run::RUN_FORMAT
 }
 
-/// Everything that steers decisions, recorded so that replay decides the same way.
+/// Everything that steers decisions, recorded so that every resume of the run decides
+/// the same way, whatever the host's options are by then.
 pub struct RunOptions {
-    pub restart_limit: u32,          // interrupted attempts of one step in a row; default 3
+    pub restart_limit: u32,          // restarts in a row (section 6); default 5
     pub model_retry: RetryPolicy,    // for model errors Rig marks retryable
     pub tool_replay: BTreeMap<String, ToolReplay>, // overrides by tool name
 }
 pub struct RetryPolicy { pub max_attempts: u32, pub base_delay_ms: u64, pub max_delay_ms: u64 }
+
+/// Written first by every driver that takes over a run with no RunFinished.
+pub struct RunResumed { pub owner: String, pub epoch: u64 }
+
+/// Written last by `suspend`: the run was stopped on purpose.
+pub struct RunSuspended {}
 
 pub struct ModelCallStarted {          // the intent of a model call
     pub turn: u32,
@@ -238,17 +315,30 @@ pub struct ModelCallStarted {          // the intent of a model call
     pub request: Option<rig_agent::run::PreparedRequest>,
 }
 
-pub struct ModelCallFinished {         // closes exactly one ModelCallStarted
+pub struct ModelCallFinished {         // the model call returned
     pub turn: u32,
     pub attempt: u32,
     pub outcome: ModelOutcome,
 }
 pub enum ModelOutcome {
-    Answered(rig_agent::run::ModelTurn), // fed to AgentRun::model_response
+    /// A whole reply, fed to AgentRun::model_response.
+    Answered(rig_agent::run::ModelTurn),
+    /// A streamed reply, fed to record_streamed_completion_call, then streamed_turn.
+    Streamed(StreamedAnswer),
+    /// The call returned an error.
     Failed(rig_core::error::ErrorReport),
-    Interrupted, // written by resume: the process stopped during the call
-    Suspended,   // written by suspend: stopped on purpose, not counted as a crash
 }
+pub struct StreamedAnswer {
+    pub usage: rig_core::completion::Usage,
+    pub identity: rig_core::completion::ResponseIdentity,
+    pub finish_reason: Option<rig_core::completion::FinishReason>,
+    pub raw: serde_json::Value,
+    pub turn: rig_agent::run::streamed::StreamedTurn, // carries `cut_off`
+}
+
+/// Closes a model call that did not return: the process stopped during it (written by
+/// resume), or `suspend` stopped it.
+pub struct ModelCallInterrupted { pub turn: u32, pub attempt: u32 }
 
 pub struct ToolCallStarted {           // the intent of a tool call
     pub turn: u32,
@@ -260,39 +350,63 @@ pub struct ToolCallStarted {           // the intent of a tool call
     pub replay: ToolReplay,            // decided at attempt 1, never changed after
 }
 
-pub struct ToolCallFinished {          // closes exactly one ToolCallStarted
+pub struct ToolCallFinished {          // the tool call returned
     pub turn: u32,
     pub index: u32,
     pub attempt: u32,
     pub outcome: ToolOutcome,
 }
 pub enum ToolOutcome {
-    /// The tool returned. `published` is what it published with
-    /// `ToolContext::insert_result`; inbound context values are never recorded.
-    Returned { result: rig_core::tool::ToolResult,
-               published: Option<rig_core::tool::ToolResultContext> },
-    /// Written by resume. `answer: Some` closes the call with that result (an unsafe
-    /// tool, or a tool no longer registered). `answer: None` means it runs again.
-    Interrupted { answer: Option<rig_core::tool::ToolResult> },
+    /// What the model is told: the tool's result, or the failed result made of a
+    /// dispatch error (section 7).
+    Returned(rig_core::tool::ToolResult),
+    /// A dispatch error that ends the run (section 7). RunFinished follows in the
+    /// same transaction.
+    Fatal(rig_core::error::ErrorReport),
+}
+
+/// Closes a tool call that did not return, or that was never run.
+pub struct ToolCallInterrupted {
+    pub turn: u32,
+    pub index: u32,
+    pub attempt: u32,
+    /// `Some`: the call is answered with this result and never run again.
+    /// `None`: it runs again; attempt + 1's ToolCallStarted is in the same transaction.
+    pub answer: Option<rig_core::tool::ToolResult>,
 }
 
 pub enum ToolReplay { Safe, Unsafe }
 
 pub struct RunFinished {
+    pub summary: RunSummary,  // no Rig types: readable after any Rig upgrade
     pub outcome: Result<rig_agent::run::PromptResponse, RunFailure>,
 }
-pub struct RunFailure { pub kind: FailureKind, pub message: String }
-pub enum FailureKind { Model, MaxTurns, OutputSchema, RestartLimit, Abandoned, Other }
+pub struct RunSummary { pub ok: bool, pub text: String,
+                        pub input_tokens: Option<u64>, pub output_tokens: Option<u64> }
+pub struct RunFailure {
+    pub kind: FailureKind,
+    pub message: String,
+    /// The run's history when it failed, from PromptError::MaxTurns and Cancelled,
+    /// so that a chat can go on from it. Empty when Rig gives none.
+    pub history: Vec<rig_core::completion::Message>,
+}
+pub enum FailureKind {
+    Model, MaxTurns, InvalidToolCall, OutputSchema, ToolDispatch, Cancelled,
+    RestartLimit, Abandoned, Other,
+}
 ```
 
 Each stored event also carries its `seq`, its log format (section 13) and `at_ms`, the
-wall-clock time from `rig_core::now_ms()`. The time is for people. No decision reads it.
+wall-clock time from the clock. The time is for people. No decision reads it.
 
 Invariants a reader can check:
 
 - The first event is `RunStarted`; `RunFinished`, if present, is the last.
-- Every `*Started` is closed by exactly one `*Finished` with the same turn, index and
-  attempt. While tools run one at a time, an open intent can only be the last event.
+- Every `*CallStarted` is closed by exactly one `*CallFinished` or `*CallInterrupted`
+  with the same turn, index and attempt. While tools run one at a time, an open intent
+  can be followed only by `RunResumed` events.
+- `RunResumed` and `RunSuspended` come only between steps, apart from the `RunResumed`
+  events after an open intent.
 - Attempts of one step are numbered 1, 2, 3 without gaps.
 
 ## 5. The commit rule
@@ -303,30 +417,48 @@ Invariants a reader can check:
 In detail:
 
 1. **Intent before effect.** A model call or tool call starts only after `append` of its
-   `*Started` event returned `Ok`. `Ok` means the transaction committed with SQLite
-   `synchronous = FULL`, so the event survives a power cut as well as a process crash.
+   `*CallStarted` event returned `Ok`. `Ok` means the transaction is durable
+   (section 12).
 2. **Outcome before use.** A model answer or tool result is fed to `AgentRun`, shown as
-   committed, or followed by the next effect only after its `*Finished` event is
+   committed, or followed by the next effect only after its `*CallFinished` event is
    durable. The final answer is returned to the caller only after `RunFinished` is
    durable.
 3. **Outside inputs are events.** A decision that depends on anything outside the log
-   (the current tool registry, the current options, the clock) is written as an event
-   before it takes effect. The tool replay class is fixed in `ToolCallStarted`, the
-   request in `ModelCallStarted`, the options in `RunStarted`.
+   (the current tool registry, the current options, the clock, a takeover) is written as
+   an event before it takes effect. The tool replay class is fixed in
+   `ToolCallStarted`, the request in `ModelCallStarted`, the options, model and versions
+   in `RunStarted`, a takeover in `RunResumed`, and a tool found missing in
+   `ToolCallInterrupted` (section 7).
 4. **Only the lease holder appends** (section 11).
 
-Streamed text from the model is shown to the user as it arrives, marked provisional,
-and is never recorded. If the run crashes mid-stream, that text is dropped and the call
-is made again. Only the finished `ModelTurn` is recorded, so a streamed and an unstreamed
-call produce the same events.
+**Streaming.** Streamed text from the model is shown to the user as it arrives, marked
+provisional, and is not recorded. If the run crashes mid-stream, that text is lost and
+the call is made again. When the stream ends, the assembled turn is recorded as
+`Streamed`, with the calls the reply was cut off in the middle of
+(`StreamedTurn::cut_off`), and fed through Rig's streamed API,
+`record_streamed_completion_call` and then `streamed_turn`. A whole reply is recorded as
+`Answered` and fed through `model_response`. The two are not interchangeable:
+`model_response` assumes no call was cut off, while a streamed reply that hit its output
+limit can end in a call whose arguments are cut short and may still parse. The streamed
+path answers such a call as cut off and never runs it. Small output limits on on-device
+models make this a real case. So a streamed and an unstreamed run give different events,
+and replay always feeds an answer through the path it was recorded from.
 
-Pure work is not an effect. Building a request with `prepare_request` or asking
+Without hooks, a tool call that the assembler rejects mid-stream is settled by the run's
+policy (`AgentRun::unhandled_invalid_tool_call()`), as in Rig's own driver. `Ignore`
+drops it from the turn: the recorded `StreamedTurn` does not hold it, and
+`ignore_streamed_invalid_tool_call` changes nothing in the machine, so replay need not
+repeat it. `Fail` ends the run.
+
+**Pure work** is not an effect. Building a request with `prepare_request` or asking
 `next_step()` happens in memory and may happen before the previous outcome is durable,
-as long as nothing is sent or shown. A later optimisation may therefore commit one
-outcome and the next intent in one transaction. v0 appends one event per transaction.
+as long as nothing is sent or shown. v0 appends one event per transaction, except where
+this note pairs two: the close of an interrupted attempt with the next attempt's intent,
+and a fatal outcome with `RunFinished`. A later optimisation may commit an outcome and
+the next intent together too.
 
-Reads made to build a request are not effects either: `Agent::tool_definitions`, and the
-retrieval it runs for retrieved tools, change nothing, and what they returned is
+**Reads made to build a request** are not effects either: `Agent::tool_definitions`,
+and the retrieval it runs for retrieved tools, change nothing, and what they returned is
 recorded in the request.
 
 ## 6. Replay
@@ -337,30 +469,52 @@ if the log holds the outcome, it uses it; if the log is exhausted, it performs t
 under the commit rule. The machine is pure and the driver reads no other input, so the
 same log always gives the same state.
 
+`start` of a new run takes the lease, appends `RunStarted` and goes straight to `steps`.
+Every other take of a run goes through `drive`:
+
 ```rust
-async fn drive(&self, id: &RunId) -> Result<PromptResponse, RunError> {
+async fn drive(&self, id: &RunId, context: ToolContext) -> Result<PromptResponse, RunError> {
+    let _busy = self.busy.enter(id)?;               // RunError::Busy; a drop guard leaves
     let lease = self.acquire(id).await?;            // section 11; renewed while driving
-    let mut log = Log::load(&self.storage, id).await?; // decode, upcast, check invariants
-    if let Some(done) = log.finished() { return done; }
+    let mut raw = self.storage.load(id, Seq::ZERO).await?;
+    if let Some(done) = finished(&raw)? { return done; } // decodes RunFinished only
+    self.append_resumed(&lease, &mut raw).await?;   // RunResumed, before decoding; pushed onto raw
+    if restarts_in_a_row(&raw) >= restart_limit(&raw)? { // kinds, and RunStarted only
+        return self.finish_at_restart_limit(&lease, &raw).await;
+    }
+    let mut log = Log::decode(raw)?;                // upcast, check invariants
     let start = log.run_started()?;
+    self.check_model(&start.model)?;                // RunError::ModelChanged
     let history = start.history.iter().cloned().map(Arc::new).collect();
     let mut run = AgentRun::from_spec(&start.spec, start.prompt.clone(), Some(history));
+    match self.steps(&mut log, &mut run, &context).await {
+        Ok(response) => self.finish(&mut log, Ok(response)).await,
+        Err(Stop::Run(failure)) => self.finish(&mut log, Err(failure)).await,
+        Err(Stop::Host(error)) => Err(error),       // no RunFinished: the run stays open
+    }
+}
+
+async fn steps(&self, log: &mut Log, run: &mut AgentRun, context: &ToolContext)
+    -> Result<PromptResponse, Stop>
+{
     loop {
-        match run.next_step() {
-            Err(error) => return self.finish(&mut log, Err(error.into())).await,
-            Ok(AgentRunStep::Done(response)) => return self.finish(&mut log, Ok(response)).await,
-            Ok(AgentRunStep::CallModel { prompt, history, turn }) => {
-                self.model_step(&mut log, &mut run, turn, prompt, history).await?
+        match run.next_step().map_err(Stop::run)? {
+            AgentRunStep::Done(response) => return Ok(response),
+            AgentRunStep::CallModel { prompt, history, turn } => {
+                self.model_step(log, run, turn, prompt, history).await?
             }
-            Ok(AgentRunStep::CallTools { calls }) => {
+            AgentRunStep::CallTools { calls } => {
+                // every call of the list is answered before next_step() runs again
                 for (index, call) in calls.into_iter().enumerate() {
                     match call {
                         PendingToolCall::Execute(call) => {
-                            let result = self.tool_step(&mut log, &mut run, index, &call).await?;
-                            run.answer(call.answer(result))?;
+                            let result = self.tool_step(log, index, &call, context).await?;
+                            run.answer(call.answer(result)).map_err(Stop::run)?;
                         }
-                        PendingToolCall::Malformed(call) => run.answer(call.answer(None))?,
-                        _ => return Err(RunError::UnknownRigStep), // the enum is non_exhaustive
+                        PendingToolCall::Malformed(call) => {
+                            run.answer(call.answer(None)).map_err(Stop::run)?
+                        }
+                        _ => return Err(Stop::Host(RunError::UnknownRigStep)), // non_exhaustive
                     }
                 }
             }
@@ -369,41 +523,67 @@ async fn drive(&self, id: &RunId) -> Result<PromptResponse, RunError> {
 }
 ```
 
+**How a run ends.** `Stop::run` turns a `PromptError` into a `RunFailure`, keeping the
+history that `MaxTurns` and `Cancelled` carry. Every error the machine returns, from
+`next_step`, `model_response`, `resolve_unhandled_invalid_tool_call`, `streamed_turn`
+or `answer`, ends the run with `RunFinished { Err }`, and every later resume returns
+that. So does an error building a request (`prepare_request`, or the retrieval for
+retrieved tools), and a fatal tool dispatch error (section 7), as in Rig's own driver.
+Only errors about the host return without `RunFinished`: storage errors, a lost lease,
+a divergence, `ModelChanged`, `Busy` and an unknown Rig step. The run stays open, and
+the host can resume it once the cause is fixed, or abandon it.
+
 `model_step` for turn `t`:
 
-1. Read the recorded attempts of turn `t` from the log, in order. Check attempt 1's
-   request against the machine: its `chat_history` must be the `history` and then the
-   `prompt` that `next_step()` gave, after the preamble message `prepare_request` puts
-   first.
-2. If the last attempt is open (started, not finished), the process stopped during it:
-   append `ModelCallFinished { outcome: Interrupted }` for it. An open intent is always
-   the last event of the log; anywhere else it is a divergence.
-3. If the last attempt is `Answered`: call `advertise_tools(t, request.tools)` and
-   `set_previous_model(model)` with the recorded request and model, then
-   `model_response(turn)`, and return. Nothing is sent.
-4. Otherwise decide from the recorded attempts and `RunStarted.options`. Two counts
-   are kept apart. Interruptions in a row are the `Interrupted` attempts since the last
-   attempt that ended any other way; `Suspended` attempts are skipped and do not end
-   the row. If they number `restart_limit`, finish the run with `RestartLimit`. Failed
-   attempts are the `Failed` ones; if the last one is not retryable, or they number
-   `model_retry.max_attempts`, finish the run with `Model`.
-5. Otherwise run attempt `n + 1` live. If the last attempt `Failed`, wait out the retry
-   backoff first. On attempt 1, build the request with `prepare_request` for the model
-   `RunStarted.model`; if that label is no longer registered, stop with
-   `RunError::ModelMissing`. Append `ModelCallStarted`, send the request (attempt 1's on
-   a later attempt), append `ModelCallFinished`, and go to step 3.
+1. Read the recorded attempts of turn `t` from the log, in order. If there are any,
+   check the machine against attempt 1's request: its `chat_history`, after the
+   preamble message `prepare_request` puts first, must equal the `history` and then the
+   `prompt` that `next_step()` gave, compared as canonical JSON.
+2. If the last attempt finished with an answer (`Answered` or `Streamed`): call
+   `advertise_tools(t, request.tools)` and `set_previous_model(model)` with attempt 1's
+   recorded request and the run's model. Then feed the answer through the API it was
+   recorded from, and settle `NeedsResolution` with `resolve_unhandled_invalid_tool_call`
+   until the outcome is `Continue` or `TurnRetried`. Return. Nothing is sent.
+3. If the last attempt `Failed`: if Rig marked the error not retryable, or the turn's
+   `Failed` attempts number `model_retry.max_attempts`, finish the run with `Model`.
+   Crashes are not counted here; they are counted when the run is opened (below).
+4. Otherwise run attempt `n + 1` live. If the last attempt `Failed`, wait out its
+   backoff on the clock first. On attempt 1, get the turn's tool definitions and build
+   the request with `prepare_request` for the run's model. Append `ModelCallStarted`; if
+   the last attempt is open (the process stopped during it), its `ModelCallInterrupted`
+   goes in the same transaction, before it. Send the request (attempt 1's on a later
+   attempt), stream it or not, append `ModelCallFinished`, and go to step 2.
 
-`tool_step` works the same way with section 7's rules.
+`tool_step` reads the call's recorded attempts in the same way and follows section 7. A
+recorded `Returned` result, or the answer of a `ToolCallInterrupted`, is fed back as it
+is, and nothing runs. A `Fatal` outcome is always followed by `RunFinished`, so it is
+never replayed.
 
 **Divergence.** At every step the driver checks the log against the machine. The next
-recorded event must be the intent the machine asks for: a `ModelCallStarted` with the
-turn `next_step()` returned, or a `ToolCallStarted` whose index, name and arguments match
-the call at that index. Events left over after `Done` are also a divergence. On a
-divergence the driver appends nothing and returns `RunError::Divergence { seq, expected,
-found }`. The host can then leave the run or abandon it (`abandon` appends a
-`RunFinished` with `Abandoned`). A divergence means the log is damaged, or the run was
-written by a version of Rig or of this crate whose machine behaves differently
-(section 13).
+recorded intent must be the one the machine asks for: a `ModelCallStarted` with the turn
+`next_step()` returned and, on attempt 1, the history check of step 1; or a
+`ToolCallStarted` whose index and name match the call at that index and whose arguments
+are equal as canonical JSON (`to_canonical_string` on both sides, so that a change in
+key order, for example from the `preserve_order` feature of `serde_json`, is not a
+divergence). The history check is what makes promise 3 hold: `AgentRun` writes messages
+of its own (feedback on malformed calls, "not executed" results, closures), and a Rig
+version that writes them differently is caught at the next model call. `RunResumed` and
+`RunSuspended` events between steps are skipped. Events left over after `Done` are also
+a divergence. On a divergence the driver appends nothing and returns
+`RunError::Divergence { seq, expected, found }`. The host can then leave the run or
+abandon it. A divergence means the log is damaged, or the run was written by a version
+of Rig or of this crate whose machine behaves differently (section 13).
+
+**Crash loops.** Every take through `drive` appends `RunResumed` before it decodes the
+log. The restarts in a row are the `RunResumed` events since the last `RunStarted`,
+`ModelCallFinished` or `ToolCallFinished`, not counting a `RunResumed` that directly
+follows a `RunSuspended`. They are counted from the stored event kinds alone, so a crash
+anywhere counts, also one while the log is decoded or before any intent is written. When
+they reach `restart_limit`, the run ends instead of running again: any open intent is
+closed as interrupted and `RunFinished { Err(RestartLimit) }` is appended, in one
+transaction. A committed outcome starts the count over, as in Pi Durable (README,
+"Failures and Recovery"). A model call that was interrupted is sent again at once and
+counts only as a restart, not against `model_retry`.
 
 **What is not replayed.** A finished run is never replayed; its `RunFinished` is the
 answer. A run is never replayed from a saved `AgentRun`: Rig refuses a saved run of
@@ -420,20 +600,46 @@ When a tool call's intent is first written, its replay class is fixed:
   MCP's. Rig's own `Touches::Reads` reads the same way: "run again after a restart".
 - `Unsafe` otherwise, including when nothing is stated.
 
-Every attempt of a call gets the same `IdempotencyKey` in its `ToolContext`. A tool that
-changes something outside the app passes the key on (for example as an HTTP
-`Idempotency-Key`), or records the keys it has applied, and only then declares
-`idempotent_hint: true`. The declaration is the tool's promise that a second call with
-the same key and arguments has no further effect.
+Every attempt of a call gets the same `IdempotencyKey` in its `ToolContext`, beside the
+host's inbound context. A tool that changes something outside the app passes the key on
+(for example as an HTTP `Idempotency-Key`), or records the keys it has applied, and only
+then declares `idempotent_hint: true`. The declaration is the tool's promise that a
+second call with the same key and arguments has no further effect. Attempts of a `Safe`
+call may also overlap: a dropped future does not stop work a tool spawned, and a frozen
+worker may run a call that a new worker runs again (section 11). The promise must hold
+for calls with the same key that run at the same time, not only one after another.
+
+**Running a call.** The tool is resolved in the turn's catalog (section 2.2). If it is
+not registered now, it is not run: the call is answered with an "unavailable" failed
+result, recorded as `ToolCallInterrupted { answer: Some(unavailable) }`, with a
+`ToolCallStarted` in the same transaction when no attempt was started yet. A durable run
+can outlive an app update that removes a tool, and the model can work around a missing
+tool. Otherwise the driver appends `ToolCallStarted` and calls the tool.
+`ToolHandle::call` returns `Result<ToolAnswer, ErrorReport>`. An `Err` is mapped as
+Rig's own driver maps it (rig-agent, `agent/engine.rs`):
+
+| `ErrorReport::kind` | Recorded as | The run |
+|---|---|---|
+| `Denied` (a layer refused the call) | `Returned(ToolResult::failed(report.refused().into()))` | goes on; the model sees a refusal |
+| `HandlerUnavailable`, `Divergence` | `Fatal(report)` | ends, `ToolDispatch` |
+| `Cancelled` | `Fatal(report)` | ends, `Cancelled` |
+| any other | `Returned(ToolResult::failed(report.into()))` | goes on; the model sees a failure |
+
+A tool that returns a failed `ToolResult` is not a crash either: it is recorded as
+`Returned` and the model sees it, as in a run without rig-durable. What a tool publishes
+into its context (`ToolAnswer::context`) is not recorded: `ExecCall::answer` takes only
+the result, and without hooks nothing reads it.
 
 On resume, an open tool intent is closed like this:
 
-| Class | Tool still registered | What resume appends | Then |
+| Class | Tool registered now | What resume appends | Then |
 |---|---|---|---|
-| `Safe` | yes, and fewer than `restart_limit` interruptions in a row | `ToolCallFinished { Interrupted { answer: None } }` | `ToolCallStarted { attempt + 1 }` and the tool runs again with the same key |
-| `Safe` | yes, limit reached | `Interrupted { answer: Some(interrupted result) }` | The model gets the result; the call is not run again |
-| `Unsafe` | either | `Interrupted { answer: Some(interrupted result) }` | The model gets the result; the call is not run again |
-| `Safe` | no | `Interrupted { answer: Some(unavailable result) }` | The model gets the result |
+| `Safe` | yes | `ToolCallInterrupted { answer: None }` and `ToolCallStarted { attempt + 1 }`, in one transaction | The tool runs again with the same key |
+| `Unsafe` | either | `ToolCallInterrupted { answer: Some(interrupted result) }` | The model gets the result; the call is not run again |
+| `Safe` | no | `ToolCallInterrupted { answer: Some(unavailable result) }` | The model gets the result |
+
+A `Safe` tool that crashes the app every time is stopped by the restart count of
+section 6, like any other crash loop.
 
 The interrupted result is a failed `ToolResult` the model sees:
 
@@ -447,10 +653,7 @@ ToolResult::failed(
 ```
 
 It is written into the log once, so a later change to the wording does not change the
-history of runs already written.
-
-A tool that returns an error is not a crash: its `ToolResult` is recorded as `Returned`
-and the model sees it, as in a run without rig-durable.
+history of runs already written. The unavailable result is built the same way.
 
 Model calls have no idempotency key. A model call has no side effect outside the run, so
 it is always safe to send again. On-device models make that cheap; a paid API would
@@ -466,11 +669,12 @@ registered with `AgentBuilder` as Rig tools:
 
 The prompt is "Find my notes on Lisbon and add a link to them in Trip plan". The model
 calls both tools in its first reply and answers in its second. Tools run one at a time,
-in the order of the reply. Run id `r1`.
+in the order of the reply. The run is started with `start`, so the model calls are not
+streamed. Run id `r1`.
 
 | seq | Event | Fields that matter |
 |---|---|---|
-| 1 | `RunStarted` | prompt, history `[]`, spec (with `max_turns: Some(3)`), options, model `default` |
+| 1 | `RunStarted` | prompt, history `[]`, spec (with `max_turns: Some(3)`), options, model `default`, versions |
 | 2 | `ModelCallStarted` | turn 1, attempt 1, request with both tool definitions |
 | 3 | `ModelCallFinished` | turn 1, attempt 1, `Answered`: two tool calls |
 | 4 | `ToolCallStarted` | turn 1, index 0, attempt 1, `search_notes`, `{"query":"Lisbon"}`, `Safe` |
@@ -479,9 +683,10 @@ in the order of the reply. Run id `r1`.
 | 7 | `ToolCallFinished` | turn 1, index 1, attempt 1, `Returned`: ok |
 | 8 | `ModelCallStarted` | turn 2, attempt 1, request ending in the two tool results |
 | 9 | `ModelCallFinished` | turn 2, attempt 1, `Answered`: text |
-| 10 | `RunFinished` | `Ok(PromptResponse)` |
+| 10 | `RunFinished` | summary, `Ok(PromptResponse)` |
 
-The idempotency keys are `r1/1/0` and `r1/1/1`.
+The idempotency keys are `r1/1/0` and `r1/1/1`. Started with `stream`, the same run
+records `Streamed` in place of `Answered` at seq 3 and 9.
 
 ## 9. Worked example: a crash during a model call
 
@@ -493,34 +698,44 @@ the operating system kills the app. The log on disk:
 | 1-7 | as in section 8 |
 | 8 | `ModelCallStarted { turn: 2, attempt: 1, request: Some(..) }` |
 
-The app restarts. It asks `open_runs()`, finds `r1`, and calls `resume(r1)`:
+The app restarts. It asks `open_runs()`, finds `r1`, and calls `resume(r1, context)`:
 
-1. `acquire(r1)` takes the lease. The app uses one stable owner id per installation, so
-   it takes it at once, with a new epoch (section 11).
-2. `load(r1, Seq::ZERO)` returns events 1 to 8. `AgentRun::from_spec` builds the
-   machine from event 1.
-3. `next_step()` returns `CallModel { turn: 1 }`. The log holds attempt 1 of turn 1,
-   `Answered` (events 2, 3). The driver calls `advertise_tools`, `set_previous_model`
-   and `model_response` with the recorded data. Nothing is sent.
-4. `next_step()` returns `CallTools` with two calls. Index 0 matches event 4 and is
+1. `acquire(r1)` takes the lease. With a fresh owner id per process, the default, it
+   waits until the dead process's lease expires (at most `ttl`, 30 s). A browser app
+   whose OPFS database admits one tab can set `reclaim_own_leases` and takes the lease
+   back at once (section 11). Either way the epoch goes up by one.
+2. `load(r1, Seq::ZERO)` returns events 1 to 8. No `RunFinished`. The driver appends
+   `RunResumed { owner, epoch }` as event 9. Restarts in a row: one (event 9; the last
+   outcome is event 7). The limit is 5.
+3. The log is decoded and `AgentRun::from_spec` builds the machine from event 1. The
+   run's model `default` is still registered.
+4. `next_step()` returns `CallModel { turn: 1 }`. The log holds attempt 1 of turn 1,
+   `Answered` (events 2, 3), and its request's history matches the machine's. The
+   driver calls `advertise_tools`, `set_previous_model` and `model_response` with the
+   recorded data. Nothing is sent.
+5. `next_step()` returns `CallTools` with two calls. Index 0 matches event 4 and is
    answered with event 5's result. Index 1 matches event 6 and is answered with event
    7's result. No tool runs.
-5. `next_step()` returns `CallModel { turn: 2 }`. Event 8 matches, and it is open.
-   Resume appends `ModelCallFinished { turn: 2, attempt: 1, outcome: Interrupted }` as
-   event 9. One interruption is below the limit of 3.
-6. The driver appends `ModelCallStarted { turn: 2, attempt: 2, request: None }` as event
-   10, sends attempt 1's request again, and on the answer appends `ModelCallFinished {
-   turn: 2, attempt: 2, Answered }` as event 11. `model_response` is called.
-7. `next_step()` returns `Done`. `RunFinished` is appended as event 12 and the answer is
+6. `next_step()` returns `CallModel { turn: 2 }`. Event 8 matches, its history check
+   passes, and it is open. The driver appends, in one transaction,
+   `ModelCallInterrupted { turn: 2, attempt: 1 }` as event 10 and
+   `ModelCallStarted { turn: 2, attempt: 2, request: None }` as event 11. It sends
+   attempt 1's request again and on the answer appends
+   `ModelCallFinished { turn: 2, attempt: 2, Answered }` as event 12. `model_response`
+   is called.
+7. `next_step()` returns `Done`. `RunFinished` is appended as event 13 and the answer is
    returned. The lease is released.
 
-If the model crashes the app on that request every time, the third interruption in a row
-ends the run with `RunFinished { Err(RestartLimit) }` instead of a crash loop. The user
-sees an error, not an app that dies at every start.
+If the model crashes the app on that request every time, each start appends a
+`RunResumed`, closes the open attempt and starts the next, and no outcome is committed in
+between. At the fifth start in a row the count reaches the limit: the driver closes
+the open attempt and appends `RunFinished { Err(RestartLimit) }` instead of sending the
+request again. The user sees an error, not an app that dies at every start.
 
-If the user had moved the app to the background and the host had called `suspend(r1)`,
-the call would have been closed with `Suspended`. A suspension does not count towards
-the limit.
+If the host had called `suspend(r1)` when the app left the foreground, the call would
+have been closed with `ModelCallInterrupted` and `RunSuspended` appended. The next
+`RunResumed` follows a `RunSuspended` and is not counted. A suspended run is not running,
+so a kill of the app in the background interrupts nothing.
 
 ## 10. Worked example: a crash during a tool call
 
@@ -531,38 +746,41 @@ Same run. This time the app is killed while `append_to_note` runs. The log on di
 | 1-5 | as in section 8 |
 | 6 | `ToolCallStarted { turn: 1, index: 1, attempt: 1, name: "append_to_note", replay: Unsafe }` |
 
-`resume(r1)` replays events 1 to 5 as in section 9: the model's first reply and the
-`search_notes` result come from the log, and `search_notes` does not run again. Then the
-`CallTools` step reaches index 1, which matches event 6, and event 6 is open.
+`resume(r1, context)` appends `RunResumed` as event 7, then replays events 1 to 5 as in
+section 9: the model's first reply and the `search_notes` result come from the log, and
+`search_notes` does not run again. Then the `CallTools` step reaches index 1, which
+matches event 6, and event 6 is open.
 
-**`append_to_note` is `Unsafe`.** The text may already be in the note. Resume appends:
+**`append_to_note` is `Unsafe`.** The text may already be in the note. The driver
+appends:
 
 | seq | Event |
 |---|---|
-| 7 | `ToolCallFinished { turn: 1, index: 1, attempt: 1, Interrupted { answer: Some(interrupted result) } }` |
+| 8 | `ToolCallInterrupted { turn: 1, index: 1, attempt: 1, answer: Some(interrupted result) }` |
 
 and answers the call with that result. The tool does not run again. The driver goes on
-live: event 8 is `ModelCallStarted { turn: 2 }`, and the model reads that the append was
+live: event 9 is `ModelCallStarted { turn: 2 }`, and the model reads that the append was
 interrupted. It can read the note and decide whether to append again, which would be a
-new call with a new key. From event 8 on, the run goes on as in section 8.
+new call with a new key. From event 9 on, the run goes on as in section 8.
 
-**If `append_to_note` were declared idempotent.** Say the tool is
+**If the tool were declared idempotent.** Say the tool is
 `set_note_property(note, key, value)` instead, annotated `idempotent_hint: true`, so
-event 6 says `replay: Safe`. Resume appends:
+event 6 says `replay: Safe`. The driver appends, in one transaction:
 
 | seq | Event |
 |---|---|
-| 7 | `ToolCallFinished { turn: 1, index: 1, attempt: 1, Interrupted { answer: None } }` |
-| 8 | `ToolCallStarted { turn: 1, index: 1, attempt: 2, ... }` |
+| 8 | `ToolCallInterrupted { turn: 1, index: 1, attempt: 1, answer: None }` |
+| 9 | `ToolCallStarted { turn: 1, index: 1, attempt: 2, ... }` |
 
 and runs the tool again with the same key `r1/1/1`. Setting a property to the same value
-twice leaves the note as setting it once. Event 9 is `ToolCallFinished { attempt: 2,
+twice leaves the note as setting it once. Event 10 is `ToolCallFinished { attempt: 2,
 Returned }`, and the run goes on from `ModelCallStarted { turn: 2 }`.
 
-**If the app is killed after the tool returned, before event 7 was written.** The log
-on disk is again events 1 to 6, so resume cannot tell this case from the first. That is
-why an unsafe tool is never run again: here the note already has the text, and the
-model is told "may or may not have taken effect".
+**If the app is killed after the tool returned, before its outcome was written.** The
+log on disk is again events 1 to 6, so resume cannot tell this case from the first. That
+is why an unsafe tool is never run again: here the note already has the text, and the
+model is told "may or may not have taken effect". The tool's own result is lost; for a
+tool that creates something, the model may have to look for it.
 
 ## 11. Leases
 
@@ -574,30 +792,49 @@ pub struct Lease { pub run: RunId, pub fence: Fence, pub expires_at_ms: u64 }
 pub enum Acquired { Taken(Lease), Held { owner: String, expires_at_ms: u64 } }
 ```
 
-- `acquire(run, owner, ttl, now)` takes the lease when there is none, when it has
-  expired, or when `owner` already holds it. Every take raises the epoch by one.
+- `acquire(run, owner, ttl, now, reclaim)` takes the lease when there is none, when it
+  has expired or was released, or, only when `reclaim` is true, when `owner` already
+  holds it. Every take raises the epoch by one.
 - `renew(lease, ttl, now)` extends the lease if the row still holds its owner and epoch.
   It succeeds after expiry as long as nobody took the lease meanwhile.
-- `release(lease)` gives it up.
+- `release(lease)` ends the lease and keeps the row with its epoch.
 - `append` checks, in the same transaction as the insert, that the row still holds the
   caller's owner and epoch. A worker whose lease was taken over gets `Fenced` and stops.
   Expiry is never checked at append: only a takeover fences, and a takeover always
   changes the epoch.
 
-While a run is driven, the driver renews every `ttl / 3`. Renewal runs beside the
-current step (`futures::future::select`), with `rig_core::wasm_compat::sleep` as the
-timer. If a renewal finds the lease taken, the driver drops the step and returns
-`RunError::LeaseLost`. Default `ttl`: 30 s.
+**The epoch of a run never decreases.** A lease row is never deleted, not by `release`
+and not by `delete` (section 12). If it were, the next take would be epoch 1 again, and a
+frozen worker holding an old `Fence { owner, epoch: 1 }` would pass the fence check.
+D-04 tests this across release, a new take, and delete.
 
-**Owner ids.** Robsidian runs one process per device, and in a browser the OPFS
-database admits one connection, so the host should hold a Web Lock for its lifetime, as
-Pi Durable advises for IndexedDB. Such a host uses one stable owner id per installation:
-after a crash the restarted app re-takes its own lease at once instead of waiting for it
-to expire, and the new epoch fences anything the old process might still write. A host
-where several processes share one database uses one owner id per process and waits out
-the `ttl` after a crash. Inside one process, `DurableAgent` keeps the set of runs it is
-driving and answers a second `resume` of the same run with `RunError::Busy`, so that two
-drivers in one process do not fence each other back and forth.
+**Safety never depends on clocks.** The clock and the `ttl` decide only when a waiting
+worker may take a run over. Whether an append is accepted depends only on the epoch and
+the last seq, both read in the append's own transaction. Promise 2 depends on neither
+(below).
+
+While a run is driven, the driver renews every `ttl / 3`. Renewal runs beside the
+current step (`futures::future::select`), with the clock's `sleep` as the timer. If a
+renewal finds the lease taken, the driver drops the step and returns
+`RunError::LeaseLost`. Default `ttl`: 30 s. A step that blocks its thread, such as
+inference in the same thread or a slow fsync, delays renewal, and the lease may expire.
+That is safe: expiry is not checked at append, so the worker goes on until another one
+takes the run, and from then on it is fenced.
+
+**Owner ids.** By default each process uses a fresh random owner id. A lease then
+excludes every other process, including a second copy of the app, and after a crash the
+restarted app waits out the dead process's lease, at most `ttl`, before it resumes. A
+host that knows no other process can use the database may give a stable owner id per
+installation and set `reclaim_own_leases`: after a crash, the restarted app takes its
+own lease back at once, with a new epoch that fences anything the old process might
+still write. That knowledge must come from a lock. In a browser it comes from the OPFS
+database itself, where the sync-access-handle VFS lets only one worker open the database
+(D-09 confirms it), or from a Web Lock, as Pi Durable advises for IndexedDB. Natively it
+comes from SQLite's `locking_mode = EXCLUSIVE` or a lock file. Without such a lock, two
+processes with one id would take the run from each other at every step: promise 2 would
+still hold, but each in-flight `Unsafe` call would be answered "interrupted". Inside one
+process, `DurableAgent` keeps the set of runs it is driving, with a drop guard, and
+answers a second `resume` of the same run with `RunError::Busy`.
 
 **Why leases do not carry promise 2.** Promise 2 rests on the commit rule and on never
 running an `Unsafe` call again, not on lease timing. Take worker A, frozen by the
@@ -605,16 +842,17 @@ operating system between appending a tool's intent and running it. Its lease exp
 worker B takes the run. B finds the open intent and, for an `Unsafe` call, closes it as
 interrupted without running it. When A wakes, it runs the tool once and then fails to
 append (`Fenced`). The tool ran once, and the log says "may or may not have taken
-effect", which is true. For a `Safe` call both may run it, with the same key. Leases
-keep two workers from doing the same work and keep the log in one order. Fencing keeps a
-late worker out of the log.
+effect", which is true. For a `Safe` call both may run it, with the same key, possibly at
+the same time (section 7). Leases keep two workers from doing the same work and keep the
+log in one order. Fencing keeps a late worker out of the log.
 
 ## 12. Storage
 
 Storage stores encoded events and lease rows. It does not decode events: decoding and
 upcasting happen once, in the crate. This replaces the sketch in TASKS.md: `append` is
 fenced and checked against the last `Seq`, the clock is passed in so tests can control
-time, and the futures are `Send` on native targets (section 14).
+time, finished runs can be deleted, and the futures are `Send` on native targets
+(section 14).
 
 ```rust
 use rig_core::wasm_compat::{WasmBoxedFuture as BoxFuture, WasmCompatSend, WasmCompatSync};
@@ -630,12 +868,16 @@ pub trait Storage: WasmCompatSend + WasmCompatSync {
         -> BoxFuture<'a, Result<Seq, StorageError>>;
     /// The events after `after`, in seq order.
     fn load<'a>(&'a self, run: &'a RunId, after: Seq) -> BoxFuture<'a, Result<Vec<StoredEvent>, StorageError>>;
-    fn acquire<'a>(&'a self, run: &'a RunId, owner: &'a str, ttl_ms: u64, now_ms: u64)
+    fn acquire<'a>(&'a self, run: &'a RunId, owner: &'a str, ttl_ms: u64, now_ms: u64, reclaim: bool)
         -> BoxFuture<'a, Result<Acquired, StorageError>>;
     /// `None` when the lease was taken by someone else.
     fn renew<'a>(&'a self, lease: &'a Lease, ttl_ms: u64, now_ms: u64)
         -> BoxFuture<'a, Result<Option<Lease>, StorageError>>;
+    /// Ends the lease; keeps the row and its epoch.
     fn release<'a>(&'a self, lease: &'a Lease) -> BoxFuture<'a, Result<(), StorageError>>;
+    /// Deletes the events of a run whose last event is `run_finished`, and refuses any
+    /// other run with `NotFinished`. Keeps its lease row.
+    fn delete<'a>(&'a self, run: &'a RunId) -> BoxFuture<'a, Result<(), StorageError>>;
     /// Runs whose last event is not `run_finished`.
     fn open_runs(&self) -> BoxFuture<'_, Result<Vec<RunId>, StorageError>>;
 }
@@ -643,9 +885,13 @@ pub trait Storage: WasmCompatSend + WasmCompatSync {
 pub enum StorageError {
     Fenced,                    // the lease row holds another owner or epoch
     Conflict { last: Seq },    // `after` was not the last seq
+    NotFinished,               // `delete` of a run without RunFinished
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
 ```
+
+On Wasm a JavaScript error is neither `Send` nor an `Error`, so the browser backend puts
+its text into `Backend` (a note for D-09).
 
 The SQLite backends share one schema:
 
@@ -654,15 +900,24 @@ CREATE TABLE events (
   run TEXT NOT NULL, seq INTEGER NOT NULL, format INTEGER NOT NULL,
   kind TEXT NOT NULL, at_ms INTEGER NOT NULL, body TEXT NOT NULL,
   PRIMARY KEY (run, seq)) WITHOUT ROWID;
-CREATE TABLE leases (
+CREATE TABLE leases (            -- rows are never deleted (section 11)
   run TEXT PRIMARY KEY, owner TEXT NOT NULL, epoch INTEGER NOT NULL,
-  expires_at_ms INTEGER NOT NULL) WITHOUT ROWID;
-PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
+  expires_at_ms INTEGER NOT NULL) WITHOUT ROWID;  -- release sets expires_at_ms to 0
 ```
 
 `append` is one `BEGIN IMMEDIATE ... COMMIT`: read the lease row and `max(seq)`, check
 both, insert. `PRAGMA user_version` holds the schema version, and each backend migrates
 its own tables.
+
+**Durability is per backend.** Every backend must return `Ok` from `append` only after a
+durable commit. The native backend uses `journal_mode = WAL` with `synchronous = FULL`,
+so an event survives a power cut as well as a process crash. The browser backend sets
+the journal mode its VFS supports. WAL needs shared memory, which the OPFS VFSs of
+SQLite on Wasm lack outside exclusive locking mode, so it may use a rollback journal
+instead; this is from the SQLite documentation and is not yet checked against
+`sqlite-wasm-rs`. Whether an OPFS commit survives a power cut, and not only a crash of
+the tab, depends on how the browser flushes the file. D-09 tests what it can and the
+README states the result. This note makes no power-cut claim for the browser.
 
 A storage error during a run stops the run (`RunError::Storage`). The driver does not
 retry: everything committed is consistent, and `resume` continues from it. Pi Durable
@@ -670,22 +925,22 @@ treats storage errors the same way (README, "Errors", rule 1).
 
 The log holds prompts, note text and tool results in plain text, as Rig's own saved runs
 do. It stays on the device and is never synced. Protecting the database file at rest is
-the host's job. Inbound `ToolContext` values, which may hold credentials, are never
+the host's job, and so is deciding when a finished run is deleted, for example when its
+chat is deleted. Inbound `ToolContext` values, which may hold credentials, are never
 recorded.
 
 ## 13. Log versioning
 
 Three things have versions.
 
-**The event format.** `LOG_FORMAT: u16`, 1 at first, is stored on every event. It
-changes whenever the event schema changes in any way. Readers refuse unknown event kinds
-and unknown fields in rig-durable's own structs; Rig's types inside them follow Rig's
-serde. On reading an event:
+**rig-durable's own event structs.** `LOG_FORMAT: u16`, 1 at first, is stored on every
+event. It changes whenever one of this crate's event structs changes in any way. Readers
+refuse unknown event kinds and unknown fields in these structs. On reading an event:
 
 | Stored format | What the reader does |
 |---|---|
 | equal to `LOG_FORMAT` | decode |
-| older | decode with that format's types, then upcast in memory, one version at a time, to the current types |
+| older | decode with that format's structs, then upcast in memory, one version at a time, to the current structs |
 | newer | refuse the run (`RunError::LogTooNew`) and leave it untouched |
 
 Stored events are never rewritten. A run refused as too new stays as it is, so a newer
@@ -693,14 +948,26 @@ build can still read it. This is Pi Durable's rule for documents and tasks (spec
 5.1), applied to events.
 
 **Rig's types inside events.** `Message`, `RunSpec`, `PreparedRequest`, `ModelTurn`,
-`ToolResult` and `PromptResponse` are stored with Rig's serde, which changes when Rig
-changes. `RunStarted.rig_run_format` records `rig_agent::run::RUN_FORMAT` (7 in Rig
-0.47.2). An unfinished run written under another `RUN_FORMAT` is still resumed from its
-events: if they decode and replay without divergence, it continues; if not, the run
-stops with `RunError::Incompatible` and the host may abandon it. A finished run needs
-only its `RunFinished` read. Upgrading Rig is therefore a decision for the crate's
-release: the D-06 kill tests run against the logs of the previous release, kept as
-fixtures, to show unfinished runs still resume.
+`StreamedTurn`, `ToolResult`, `ErrorReport` and `PromptResponse` are stored with Rig's
+serde, which can change when Rig changes. Only one Rig version is linked into a build,
+so these parts cannot be decoded with an older version's types and upcast, and
+`LOG_FORMAT` does not cover them. `RunStarted.versions` records the rig-durable and
+rig-agent versions and Rig's `RUN_FORMAT`. `RUN_FORMAT` alone would not be enough: it
+versions Rig's saved `AgentRun`, which the log never holds, and Rig's serde can change
+without it. `RunSpec` even fills missing fields with defaults, so it decodes silently
+across versions. The rules:
+
+- An unfinished run written with another rig-agent version is still resumed from its
+  events. If they decode and replay without divergence, including the history check of
+  section 6, it continues; if not, it stops with `RunError::Incompatible` and the host
+  may abandon it.
+- A finished run is read from `RunFinished.summary`, which holds no Rig types and stays
+  readable after any upgrade. Its `outcome` is decoded only when asked for.
+- Upgrading Rig is a decision for a release. CI keeps logs written by the previous
+  release as fixtures (finished and unfinished, streamed and not) and a test decodes and
+  resumes them, so it fails on a Rig upgrade that changes the encoding of a stored Rig
+  type. The release then either keeps its Rig version, or ships knowing that unfinished
+  runs of the old version will stop as `Incompatible`, and says so in its changelog.
 
 **The table schema.** `PRAGMA user_version`, per backend, as in section 12.
 
@@ -713,48 +980,68 @@ own bounds, so its bounds always match Rig's:
   empty on `target_family = "wasm"`. `WasmBoxedFuture` is `Send` on native only.
   `rig-http` refuses threaded Wasm (`+atomics`) at compile time, so rig-durable does
   too.
-- `Storage` returns `WasmBoxedFuture`. Natively, `DurableAgent::resume(..)` is a `Send`
-  future that a host can `tokio::spawn`, mixing freely with Rig's handler futures, which
-  are `Send` natively. The TASKS.md sketch used `#[async_trait(?Send)]` everywhere, which
-  would make the run future `!Send` on native targets too and force native hosts onto a
-  local executor. Boxed futures also keep `dyn Storage` usable.
+- `Storage` returns `WasmBoxedFuture`, and `stream()` returns a `Stream` that is
+  `WasmCompatSend`. Natively, `DurableAgent::resume(..)` is a `Send` future that a host
+  can `tokio::spawn`, mixing freely with Rig's handler futures, which are `Send`
+  natively. The TASKS.md sketch used `#[async_trait(?Send)]` everywhere, which would
+  make the run future `!Send` on native targets too and force native hosts onto a local
+  executor. Boxed futures also keep `dyn Storage` usable.
 - In the browser nothing is `Send`. A backend may hold `Rc<RefCell<..>>`; a run is
   started with `wasm_bindgen_futures::spawn_local`.
-- No executor is required. Timers use `rig_core::wasm_compat::sleep` (a timer thread
-  natively, `setTimeout` in a browser). Time comes from `rig_core::now_ms()`, because
-  `std::time::SystemTime::now()` panics on `wasm32-unknown-unknown`.
+- **In the browser everything runs in one dedicated worker**: the `DurableAgent`, the
+  agent with its model and tools, and the storage. The OPFS VFS needs a worker, because
+  OPFS sync access handles exist only there, and with everything in one worker a storage
+  call is a plain function call. A host that keeps the agent on the main thread would
+  need a `Storage` that forwards calls to the worker by messages; v0 does not offer one.
+- No executor is required. The timer and the clock come from `DurableOptions::clock`,
+  by default `rig_core::wasm_compat::sleep` (a timer thread natively, `setTimeout` in a
+  browser) and `rig_core::now_ms()`, because `std::time::SystemTime::now()` panics on
+  `wasm32-unknown-unknown`. Tests pass their own clock to drive lease expiry and
+  backoff.
 - Inside one run, work is concurrent but not parallel: lease renewal and the current
   step are polled together with `futures::future::select`. Nothing is spawned.
 - SQLite calls are synchronous and short. Natively the backend keeps
   `Mutex<rusqlite::Connection>` (a `Connection` is `Send` but not `Sync`) and never holds
-  the guard across an `.await`. In a browser, `sqlite-wasm-rs` on OPFS needs a dedicated
-  Web Worker, because OPFS sync access handles exist only there, so the crate's browser
-  backend runs in a worker. A transaction runs inside one poll, so two runs' futures can
-  never interleave inside a transaction on either target.
+  the guard across an `.await`. A transaction runs inside one poll, so two runs' futures
+  can never interleave inside a transaction on either target. With
+  `synchronous = FULL` a commit waits for an fsync, which can block the executor's
+  thread for milliseconds. There are a few commits per step, next to model calls that
+  take seconds, so v0 makes them inline; a native host that minds can wrap the backend
+  to run them with `spawn_blocking`, which the boxed futures allow.
 - Never hold a `RefCell` borrow or a mutex guard across an `.await`.
 - Dropping a run's future drops the effect in flight, and Rig cancels a dispatch when
   its future is dropped. The outcome is not committed, so a drop is the same as a crash
   at that point, and `resume` handles it. `suspend` is the clean stop: it lets a running
-  tool finish (with a grace period, after which the tool is dropped and counted as
-  interrupted) and closes a running model call as `Suspended`.
+  tool finish, closes a running model call with `ModelCallInterrupted`, appends
+  `RunSuspended`, and releases the lease. A tool still running after a grace period is
+  dropped, nothing more is written, and the stop then counts as a crash at that point.
 
 ## 15. Where the kill tests cut a run
 
 D-06 and D-07 kill a run at every boundary. A kill drops the run's future and the
-in-memory state, then calls `resume` on the same storage. Each effect has three cut
-points:
+in-memory state, then calls `resume` on the same storage. Dropping a future can cut only
+between appends; it cannot make an append fail. So the in-memory backend of D-03 takes
+faults to inject: an append that fails without committing, and an append that commits
+and then returns an error. Each effect has three cut points:
 
-- **K1**, during the append of its intent, which then does not commit. Resume sees no
-  intent and runs the step as new.
+- **K1**, during the append of its intent, which then does not commit (an injected
+  fault). Resume sees no intent and runs the step as new.
 - **K2**, after the intent committed and before the effect starts. Resume finds an open
   intent: a model call or `Safe` tool runs again, an `Unsafe` tool is answered
   "interrupted" though it never ran.
 - **K3**, after the effect and before its outcome commits. Resume cannot tell K3 from
   K2, which is the case promise 2 is built for.
 
+The tests also cut before and after `RunStarted`, after `RunResumed`, inside each
+two-event transaction (which must leave both events or neither), between an outcome and
+the next intent, before and after `RunFinished`, and during `suspend`. An append that
+commits and then reports an error must resume to the same state as one that reported
+`Ok`.
+
 The tests count each tool's executions. They pass when every killed run ends with the
-same `PromptResponse` as an unbroken run, except where an `Unsafe` call was interrupted,
-and when no `Unsafe` tool ever ran twice.
+same `PromptResponse` as an unbroken run, except where an `Unsafe` call was interrupted
+(the model is told) or the restart limit was reached; when no `Unsafe` tool ever ran
+twice; and when every rerun of a `Safe` tool had the same key.
 
 ## 16. What is taken from Pi Durable, and what differs
 
@@ -765,10 +1052,9 @@ Taken:
 | Commit intent, perform the effect, commit the outcome ("effect sandwich") | spec 5.2 | Section 5 |
 | Nothing is shown before its commit is stored | README "Concepts"; spec 1 | Section 5, rule 2 |
 | A tool call's intent is committed before `execute()`; after a crash it reruns only if declared `replay: "safe"`, otherwise the model gets an `interrupted` error result | README "Tools"; spec 8.4 | Section 7, with the safe declaration read from Rig's tool annotations |
-| A model request the process died during is a failed attempt and is sent again | README "Failures and Recovery"; spec 8.3 | Section 9 |
-| A retried request sends the same committed messages with the same pinned model and settings | spec 8.3 | `ModelCallStarted.request`, sent again unchanged |
-| A crash loop is capped: interruptions in a row are counted and end the task at `restartLimit` | spec 5.4 | `restart_limit` (section 6) |
-| A close is not a crash and is not counted | spec 5.4 | `Suspended` |
+| A request stopped by a close is sent again with the same committed messages and the same pinned model and settings | README "Failures and Recovery"; spec 8.3 | `ModelCallStarted.request`, sent again unchanged after `suspend`, and after a crash too (section 9) |
+| A crash loop is capped: each open of work a crash cut off is counted, a newly committed state starts the count over, and at `restartLimit` the work ends | README "Failures and Recovery"; spec 5.4 | `RunResumed` counted since the last outcome, `restart_limit` (section 6) |
+| A close is not a crash and is not counted | README "Failures and Recovery"; spec 5.4 | `RunSuspended` |
 | Tool idempotency keys, kept stable across reruns, for external calls | README "Tools that park"; spec 12 | `IdempotencyKey` (section 7) |
 | Nested calls are found again by position or explicit key after a rerun | README "Calling tools from tools" | Calls are named by turn and index |
 | Retried submissions with the same `requestId` find the same submission | README "Persist and Resume" | A caller-chosen `RunId`; `start` of an existing run resumes it |
@@ -783,35 +1069,88 @@ Differs:
 | Commits whole task records with checkpoints, documents and transcript entries; its spec lists "a semantic event journal" as a non-goal (spec 13) | An append-only event log; state is rebuilt by feeding the log to Rig's pure `AgentRun` | Rig already has the pure machine, so the log only has to hold its inputs |
 | A full harness: conversations, tasks, sleep and signals, parked tools, subagents, compaction, forks, extensions, code mode | One agent run, model and tool calls only | v0 scope; forks, compaction and long tool calls are D-14 items |
 | One process writes a storage; no cross-process locking (README "Storage") | A lease per run with an epoch that fences `append` | The task plan asks that a second worker cannot take a leased run |
-| SQLite in WAL mode with `synchronous = NORMAL`; the newest commits may be lost on power failure (README "Storage") | `synchronous = FULL` | With `NORMAL` a power cut can lose an intent whose tool already ran, and the tool would run again |
+| SQLite in WAL mode with `synchronous = NORMAL`; the newest commits may be lost on power failure (README "Storage") | `synchronous = FULL` natively | With `NORMAL` a power cut can lose an intent whose tool already ran, and the tool would run again |
+| A model request the host died during is a failed attempt under `settings.retry`; after the backoff the retry prepares the request again (README "Failures and Recovery"; spec 8.3) | Attempt 1's request is sent again at once, unchanged; counted only as a restart, not against `model_retry` | A crashed on-device model usually ran out of memory, which waiting does not fix, and the restart count already caps the loop. One request per turn keeps replay simple |
 | Commits throttled partial model output, so a crash keeps it as an aborted entry (spec 8.3) | Streamed text is never recorded | Simpler, and the repeated call produces it again |
 | A tool declares `replay: "safe"` in its own definition | Read from Rig's `read_only_hint` and `idempotent_hint`, with per-run overrides | Rig and MCP tools already carry these annotations |
 | A tool mints its own idempotency key and memoizes it (`api.memo`, first writer wins) | The driver derives the key from run, turn and index and hands it to the tool | Derived keys need no extra write before the external call |
-| The restart count is a field on the task record | Counted from the `Interrupted` outcomes in the log | Every attempt is closed by an event, so the log is self-describing |
-| Group commit of many commits per storage call | One transaction per event in v0 | Simplicity first; batching is an optimisation (section 5) |
+| The restart count is a field on the task record | Counted from the `RunResumed` events in the log | The log stays self-describing |
+| Group commit of many commits per storage call | One transaction per event in v0, two where section 5 pairs them | Simplicity first; batching is an optimisation |
 
 ## 17. Not in v0
 
 - Rig agent hooks, dynamic context and conversation memory (section 2.4).
-- Parallel tool calls. The design allows them: the intents of a batch are appended in
-  one transaction, the calls run together, and each outcome is appended when it comes.
-  Answers are keyed by index, so the order they arrive in does not matter.
+- Parallel tool calls. The design allows them: the intents of a batch, from one
+  `next_step()` (section 3), are appended in one transaction, the calls run together,
+  and each outcome is appended when it comes. Answers are keyed by index, so the order
+  they arrive in does not matter.
 - Snapshots of the `AgentRun` and log compaction (D-14).
 - Storing the inputs of a request instead of the whole request. Today every turn's
   `ModelCallStarted` holds the full history, so a log grows with the square of the
   turns. For runs of tens of turns with on-device context windows this is a few
   megabytes at most. D-14 can store the cut-off and the pinned inputs instead, as Pi
   Durable does (spec 8.3), and rebuild the request with `prepare_request`.
+- A `Storage` that forwards calls from the main thread to a worker (section 14).
 - MCP tools (D-13). They go through the same tool path; their annotations come from the
   MCP server, so a host may want to trust `idempotent_hint` only for servers it knows.
 
 ## 18. Decisions for the owner
 
-1. **Hooks.** v0 drives `AgentRun` itself, so it refuses agents with `AgentHook`s or
-   dynamic context and ignores conversation memory. The alternative, the stock driver,
-   loses promise 2. Supporting hooks later needs the upstream changes in section 2.4 or
-   a hook trait of rig-durable's own.
-2. **Default `restart_limit`**: 3 interruptions in a row of one step. Pi Durable uses 5.
-   A lower limit ends a crash loop sooner on a phone.
-3. **`synchronous = FULL`**: one fsync per event, a few per step. It is the price of
-   promise 2 across power loss.
+1. **Hooks, dynamic context and memory.** v0 drives `AgentRun` itself, so it refuses
+   agents with `AgentHook`s or dynamic context and ignores conversation memory. The
+   other way that keeps them, wrapping the effects the stock driver pins (section 2.3),
+   makes replay depend on hooks choosing the same way again and has no stable
+   idempotency key. **Recommendation:** refuse them in v0; propose the upstream changes
+   of section 2.4 to Rig; support hooks once they land, recording each hook decision as
+   an event.
+2. **Default `restart_limit`.** Only restarts with no committed outcome between them
+   count, and a resume after `suspend` does not. A long run that makes progress between
+   kills is therefore never ended by them, but one long on-device generation killed
+   `restart_limit` times in a row is. **Recommendation:** 5, Pi Durable's default, and
+   the README tells mobile hosts to call `suspend` when the app leaves the foreground, so
+   that the operating system's kills of background apps are not counted.
+3. **`synchronous = FULL` natively.** One fsync per transaction, a few per step.
+   **Recommendation:** keep it. It costs little next to on-device inference, and with
+   `NORMAL` a power cut can lose a committed intent whose `Unsafe` tool already ran,
+   which would then run again. Browser durability is measured in D-09, not promised.
+
+## 19. Review
+
+The note was reviewed once by the advisor before merge. Each point and what was done:
+
+| # | Point | Done |
+|---|---|---|
+| 1 | Blocking. `snapshot()` holds only always-exposed tools, so retrieved tools cannot be dispatched; the retrieval query must match Rig's driver | Fixed: `snapshot_with_dynamic` with the turn's recorded tool names, and Rig's retrieval query (sections 2.2, 2.4) |
+| 2 | Blocking. `model_response` drops cut-off calls; streamed replies need the streamed API, and the events must carry it | Fixed: `ModelOutcome::Streamed(StreamedAnswer)` replayed through `record_streamed_completion_call` and `streamed_turn`; the "same events" claim is gone; mid-stream invalid calls follow the run's policy (sections 4, 5) |
+| 3 | Blocking. `release` must keep the epoch; one stable owner id lets two processes hijack a run; say that safety does not depend on clocks | Fixed: rows never deleted, the epoch never decreases; per-process owner ids by default, `reclaim` only with a lock; stated (sections 11, 12) |
+| 4 | Blocking. Machine errors other than from `next_step` leave a run open forever; `NeedsResolution` must loop; dispatch errors have no place | Fixed: every machine error ends in `RunFinished { Err }`, only host errors do not; the loop; `ToolOutcome::Fatal` and Rig's mapping table; missing tools and request-building errors specified (sections 4, 6, 7) |
+| 5 | Promise 2 holds in every window tried | No change |
+| 6 | Promise 1 overclaims | Fixed: "Nothing committed is lost", naming what is lost (section 1) |
+| 7 | Promise 3 is not checked by the divergence test | Fixed: the history of every model call is compared with the recorded request (section 6) |
+| 8 | Compare tool arguments as JSON values | Fixed: canonical JSON with `to_canonical_string` (section 6) |
+| 9 | State between resume's close of a `Safe` call and the next attempt | Fixed: the close and the next intent are one transaction, for tools and for model calls (sections 6, 7) |
+| 10 | Crashes before an intent or during load are not counted; mobile kills; `Suspended` and the count | Fixed: `RunResumed` before decoding, counted from kinds, reset by an outcome, not counted after `RunSuspended`. Default changed to 5; owner decision 2 (sections 6, 18) |
+| 11 | `Safe` attempts may overlap | Fixed: the tool contract covers concurrent calls (section 7) |
+| 12 | The index is stable only with one `next_step()` per batch | Fixed: invariant stated (section 3) |
+| 13 | The stock-driver alternative is a false dichotomy | Fixed: the third way is described and rejected; decision 1 reworded (sections 2.3, 18) |
+| 14 | Missing costs: unforced output tool, per-run tool context, telemetry, retrieval not seen by a `Recorder` | Fixed: listed; `unforce_output_tool` copied; `ToolContext` is a parameter of `start` and `resume` (sections 2.4, 2.5) |
+| 15 | Drift between Rig releases | Fixed: exact pin and a differential test in D-05 (section 2.2) |
+| 16 | Resuming with a different agent | Fixed: the run's model label must still be bound, else `ModelChanged`; every attempt goes to the run's model (section 6) |
+| 17 | `RUN_FORMAT` is a weak proxy | Fixed: `RunStarted.versions` records rig-durable and rig-agent versions (sections 4, 13) |
+| 18 | Embedded Rig types cannot be upcast | Fixed: `LOG_FORMAT` covers only this crate's structs; Rig compatibility is shown by a fixture test in CI (section 13) |
+| 19 | A finished run may become unreadable after a Rig upgrade | Fixed: `RunSummary` without Rig types (sections 4, 13) |
+| 20 | `RunFailure` drops partial history | Fixed: `RunFailure.history` (section 4) |
+| 21 | TASKS.md still says "`?Send`" for D-02 | Fixed in TASKS.md; issue #2 to be updated |
+| 22 | WAL is likely unavailable on OPFS; power-cut claim unverified there | Fixed: journal mode per backend, requirement stated as "durable on `Ok`", no browser power-cut claim (section 12) |
+| 23 | Where `DurableAgent` runs in the browser | Fixed: everything in one dedicated worker (section 14) |
+| 24 | JS errors in `Backend` | Noted for D-09 (section 12) |
+| 25 | Renewal starved by blocking steps; blocking fsyncs | Fixed: both stated, with why they are safe (sections 11, 14) |
+| 26 | No injectable clock | Fixed: `DurableOptions::clock` (sections 2.5, 14) |
+| 27 | The worked examples check out | No change beyond the new events |
+| 28 | Pi treats an interrupted model request as a failed attempt with backoff | Fixed: moved to "Differs" with the reason; the "Taken" row now names what Pi resends unchanged, a request stopped by a close (section 16) |
+| 29 | `Storage` has no delete; serde on keys; `stream()` bound | Fixed: `delete` for finished runs; derives; `WasmCompatSend` (sections 2.5, 3, 12, 14) |
+| 30 | Fault injection; missing kill boundaries; `Busy` drop guard | Fixed: the in-memory backend injects faults; boundaries listed; drop guard (sections 6, 11, 15) |
+| 31 | D-06 "Done when" and the TASKS.md intro contradict the note | Fixed in TASKS.md; issue #6 to be updated |
+| 32 | `RunIdReused` checks only the prompt; `stream` on replay; nothing reads `published` | Fixed: prompt and history compared; `Progress::Replayed`; `published` is not recorded (sections 2.5, 7) |
+
+No point was declined.

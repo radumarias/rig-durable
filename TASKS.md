@@ -3,8 +3,9 @@
 `rig-durable` wraps a [Rig](https://github.com/0xPlaygrounds/rig) agent so that a run
 survives a crash. Every step of a run is appended to an event log before it takes
 effect. After a restart the run is replayed from the log and continues where it stopped,
-and no tool call runs twice. The design follows Pi Durable. The crate is built to be
-published on crates.io and to be useful outside the project it was started for.
+and no tool call with side effects runs twice. The design follows Pi Durable. The crate
+is built to be published on crates.io and to be useful outside the project it was
+started for.
 
 Status and discussion live in this repo's issues, one issue per row below. This file is
 the specification of each row. A change to a row is made here by pull request, and the
@@ -71,19 +72,19 @@ These came from the owner. A row that seems to need a different answer stops and
 | ID | Work | Model | Effort | Fable | Needs | Done when |
 |---|---|---|---|---|---|---|
 | [D-01](https://github.com/radumarias/rig-durable/issues/1) | Repo setup: crate skeleton, `Cargo.toml` metadata for crates.io, both licence files, pinned toolchain and minimum supported Rust version, CI with fmt, clippy, tests and a `wasm32-unknown-unknown` build | Sonnet | medium | - | - | CI is green on a pull request; `cargo publish --dry-run` passes |
-| [D-02](https://github.com/radumarias/rig-durable/issues/2) | Design note `docs/design.md`: the event types, the rule that an event is committed before its effect happens, replay, idempotency keys for tool calls, leases so that one worker owns a run, log versioning, how Rig is wrapped without a fork, and the `?Send` async model on Wasm. It names what is taken from Pi Durable and what differs | Opus | xhigh | advise | D-01 | Note merged, with a worked crash-and-resume example for a model call and for a tool call |
+| [D-02](https://github.com/radumarias/rig-durable/issues/2) | Design note `docs/design.md`: the event types, the rule that an event is committed before its effect happens, replay, idempotency keys for tool calls, leases so that one worker owns a run, log versioning, how Rig is wrapped without a fork, and the async model on Wasm, where nothing is `Send`. It names what is taken from Pi Durable and what differs | Opus | xhigh | advise | D-01 | Note merged, with a worked crash-and-resume example for a model call and for a tool call |
 | [D-03](https://github.com/radumarias/rig-durable/issues/3) | Core types from the note: `RunId`, `Seq`, the `Event` enum with a serialisation format and version field, the `Storage` trait, and an in-memory backend | Opus | high | - | D-02 | Builds for native and wasm32; serialisation round-trip tests pass |
 | [D-04](https://github.com/radumarias/rig-durable/issues/4) | Conformance test suite that any `Storage` backend must pass: append is atomic, load is ordered, a lease excludes a second owner and expires | Opus | high | - | D-03 | The suite passes on the in-memory backend and fails on a seeded broken one |
 | [D-05](https://github.com/radumarias/rig-durable/issues/5) | `DurableAgent`: the wrapper around a Rig agent that records each prompt, model response and tool call as events before acting on them | Opus | xhigh | advise | D-03 | A run with two tool calls produces the event sequence the design note gives |
-| [D-06](https://github.com/radumarias/rig-durable/issues/6) | Replay and resume: rebuild a run's state from its log and continue it, with tests that kill the run at every step boundary | Opus | xhigh | advise | D-05 | A run killed at any boundary resumes and ends with the same result as an unbroken run |
+| [D-06](https://github.com/radumarias/rig-durable/issues/6) | Replay and resume: rebuild a run's state from its log and continue it, with tests that kill the run at every step boundary | Opus | xhigh | advise | D-05 | A run killed at any boundary resumes and ends with the same result as an unbroken run, except where a call to a tool not safe to repeat was cut off, which the model is told |
 | [D-07](https://github.com/radumarias/rig-durable/issues/7) | Exactly-once tool calls: idempotency keys, recorded results reused on replay, and the lease held while a run is active | Opus | xhigh | - | D-06 | In the kill tests no tool with a side effect runs twice; a second worker cannot take a leased run |
 | [D-08](https://github.com/radumarias/rig-durable/issues/8) | Native SQLite backend with `rusqlite`, behind a feature | Sonnet | high | - | D-04 | The conformance suite passes on it; data survives a process restart |
 | [D-09](https://github.com/radumarias/rig-durable/issues/9) | Browser SQLite backend with `sqlite-wasm-rs` on OPFS, behind a feature, with a test run in a headless browser | Opus | high | - | D-04 | The conformance suite passes in the browser; data survives a reload |
 
 The `Storage` trait started from this sketch. D-02 changed it: see section 12 of
 [docs/design.md](docs/design.md). There `append` is fenced by the lease and checked
-against the last sequence number, the clock is passed in, and the futures are `Send` on
-native targets.
+against the last sequence number, the clock is passed in, finished runs can be deleted,
+and the futures are `Send` on native targets.
 
 ```rust
 #[async_trait(?Send)] // single-threaded on Wasm
