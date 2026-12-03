@@ -790,3 +790,193 @@ fn abandon_waits_for_the_lease_and_refuses_a_run_driven_here() {
         ]
     );
 }
+
+#[test]
+fn a_suspend_while_a_tool_runs_stops_before_the_next_call() {
+    // Section 8's turn calls two tools. Suspended while the first runs, the take
+    // records its result within the grace and does not start the second.
+    let clock = GateClock::default();
+    let storage = MemoryStorage::new();
+    let probe = Probe::yielding();
+    let agent = DurableAgent::new(
+        section8_agent(section8_model(), &probe),
+        storage.clone(),
+        options(Arc::new(clock.clone())),
+    )
+    .unwrap();
+    let tools = || -> Vec<&str> { probe.seen().iter().map(|seen| seen.tool).collect() };
+    let id = r1();
+    let mut take = Box::pin(agent.start(r1(), RunInput::new(PROMPT), ToolContext::new()));
+    for _ in 0..100 {
+        if !probe.seen().is_empty() {
+            break;
+        }
+        assert!(poll(&mut take).is_pending(), "the take ended");
+    }
+    assert_eq!(tools(), ["search_notes"]);
+    let mut suspend = Box::pin(agent.suspend(&id));
+    assert!(poll(&mut suspend).is_pending());
+    let Poll::Ready(result) = spin(&mut take, 100) else {
+        panic!("the suspended take did not end")
+    };
+    assert!(matches!(result, Err(RunError::Suspended)), "{result:?}");
+    drop(take);
+    assert!(matches!(poll(&mut suspend), Poll::Ready(Ok(()))));
+    assert_eq!(tools(), ["search_notes"], "`append_to_note` ran");
+    assert_eq!(
+        kinds_of(&storage),
+        [
+            "run_started",
+            "model_call_started",
+            "model_call_finished",
+            "tool_call_started",
+            "tool_call_finished",
+            "run_suspended"
+        ]
+    );
+    // The resume starts the second call.
+    let agent = durable(last_turn_agent(&probe), &storage);
+    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    assert_eq!(response.output(), ANSWER);
+    assert_eq!(tools(), ["search_notes", "append_to_note"]);
+}
+
+#[test]
+fn an_open_safe_call_whose_tool_is_gone_is_answered_unavailable() {
+    // The process stopped while `search_notes` ran, and the agent that resumes the run
+    // no longer has it: the call is not run again, and the model is told the tool is
+    // unavailable, not that the call may have taken effect.
+    let storage = MemoryStorage::new();
+    forge(&storage, encoded(&unbroken()[..4]));
+    let probe = Probe::default();
+    let model = MockCompletionModel::from_turns([MockTurn::text(ANSWER)]);
+    let agent = durable(
+        AgentBuilder::new(model.clone())
+            .preamble("You keep the user's notes.")
+            .tool(AppendToNote(probe.clone()))
+            .default_max_turns(3)
+            .build(),
+        &storage,
+    );
+    let response = block_on(agent.resume(&r1(), ToolContext::new())).unwrap();
+    assert_eq!(response.output(), ANSWER);
+    let tools: Vec<_> = probe.seen().iter().map(|seen| seen.tool).collect();
+    assert_eq!(tools, ["append_to_note"]);
+    let stored = block_on(events(&storage, &r1()));
+    assert_eq!(
+        kinds(&stored)[4..],
+        [
+            "run_resumed",
+            "tool_call_interrupted",
+            "tool_call_started",
+            "tool_call_finished",
+            "model_call_started",
+            "model_call_finished",
+            "run_finished"
+        ]
+    );
+    let Event::ToolCallInterrupted(closed) = &stored[5] else {
+        unreachable!()
+    };
+    assert_eq!((closed.turn, closed.index, closed.attempt), (1, 0, 1));
+    let answer = serde_json::to_string(&closed.answer).unwrap();
+    assert!(answer.contains("no tool named `search_notes`"), "{answer}");
+    let told = serde_json::to_string(&model.requests()[0]).unwrap();
+    assert!(!told.contains("may or may not"), "{told}");
+}
+
+#[test]
+fn abandon_while_another_worker_holds_the_lease() {
+    let clock = GateClock::default();
+    let storage = MemoryStorage::new();
+    let log = unbroken();
+    forge(&storage, encoded(&log[..9]));
+    let Acquired::Taken(lease) =
+        block_on(storage.acquire(&r1(), "other", 10_000, 0, false)).unwrap()
+    else {
+        panic!("the run is leased")
+    };
+    let agent = DurableAgent::new(
+        last_turn_agent(&Probe::default()),
+        storage.clone(),
+        options(Arc::new(clock.clone())),
+    )
+    .unwrap();
+    let id = r1();
+    let appends = storage.appends();
+
+    // A suspend ends the wait: abandon returns `Suspended` and writes nothing.
+    let mut abandon = Box::pin(agent.abandon(&id, "gone"));
+    assert!(spin(&mut abandon, 20).is_pending(), "abandon did not wait");
+    let mut suspend = Box::pin(agent.suspend(&id));
+    assert!(poll(&mut suspend).is_pending());
+    assert!(matches!(
+        spin(&mut abandon, 5),
+        Poll::Ready(Err(RunError::Suspended))
+    ));
+    drop(abandon);
+    assert!(matches!(poll(&mut suspend), Poll::Ready(Ok(()))));
+    assert_eq!(storage.appends(), appends, "nothing written");
+
+    // The other worker finishes the run while abandon waits: abandon looks again under
+    // the lease, finds it finished, and writes nothing.
+    let mut abandon = Box::pin(agent.abandon(&id, "gone"));
+    assert!(spin(&mut abandon, 20).is_pending(), "abandon did not wait");
+    let after = block_on(storage.load(&r1(), Seq::ZERO))
+        .unwrap()
+        .last()
+        .unwrap()
+        .seq;
+    block_on(storage.append(&r1(), &lease.fence, after, &encoded(&log[9..]))).unwrap();
+    block_on(storage.release(&lease)).unwrap();
+    let appends = storage.appends();
+    clock.open.store(true, Ordering::SeqCst);
+    assert!(matches!(spin(&mut abandon, 20), Poll::Ready(Ok(()))));
+    assert_eq!(storage.appends(), appends, "abandon wrote");
+    let stored = block_on(events(&storage, &r1()));
+    let Some(Event::RunFinished(finished)) = stored.last() else {
+        unreachable!()
+    };
+    assert!(finished.outcome.is_ok());
+}
+
+#[test]
+fn an_open_intent_that_does_not_parse_still_lets_the_run_end() {
+    // The intent of `append_to_note` is left open, and its row is damaged: abandon, and
+    // a resume at the restart limit, write `RunFinished` alone.
+    let mut log = unbroken()[..6].to_vec();
+    let Event::RunStarted(started) = &mut log[0] else {
+        unreachable!()
+    };
+    started.options.restart_limit = 1;
+    let mut rows = encoded(&log);
+    rows[5].body = "{\"turn\":".into();
+    for (abandon, ends, kind) in [
+        (true, &["run_finished"][..], FailureKind::Abandoned),
+        (
+            false,
+            &["run_resumed", "run_finished"],
+            FailureKind::RestartLimit,
+        ),
+    ] {
+        let storage = MemoryStorage::new();
+        forge(&storage, rows.clone());
+        let agent = durable(last_turn_agent(&Probe::default()), &storage);
+        if abandon {
+            block_on(agent.abandon(&r1(), "damaged")).unwrap();
+        } else {
+            let resumed = block_on(agent.resume(&r1(), ToolContext::new()));
+            assert!(
+                matches!(&resumed, Err(RunError::Failed(failure)) if failure.kind == kind),
+                "{resumed:?}"
+            );
+        }
+        let stored = block_on(storage.load(&r1(), Seq::ZERO)).unwrap();
+        let kinds: Vec<&str> = stored[6..].iter().map(|row| row.kind.as_str()).collect();
+        assert_eq!(kinds, ends);
+        let Ok(Event::RunFinished(finished)) = stored.last().unwrap().decode() else {
+            unreachable!()
+        };
+        assert_eq!(finished.outcome.unwrap_err().kind, kind);
+    }
+}

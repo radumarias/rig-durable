@@ -353,10 +353,14 @@ impl<S: Storage> DurableAgent<S> {
     ///
     /// The run is not replayed, so this works on a run refused as
     /// [`RunError::Incompatible`] or [`RunError::Divergence`]; the summary then has no
-    /// token counts. It takes the run's lease, waiting while another worker holds it,
-    /// and writes no `RunResumed`. `Ok(())` for a run that has finished, whatever its
-    /// outcome, so a retried abandon is harmless; [`RunError::NotFound`] for an id with
-    /// no event; [`RunError::Busy`] while this value drives the run (suspend it first);
+    /// token counts. An open call whose stored intent does not parse is left without a
+    /// close, and `RunFinished` is written alone. It takes the run's lease, waiting
+    /// while another worker holds it, and writes no `RunResumed`; a
+    /// [`suspend`](Self::suspend) of `id` during that wait ends it, and this returns
+    /// [`RunError::Suspended`] and writes nothing. `Ok(())` for a run that has finished,
+    /// whatever its outcome, also when it finished while this waited for the lease, so
+    /// a retried abandon is harmless; [`RunError::NotFound`] for an id with no event;
+    /// [`RunError::Busy`] while this value drives the run (suspend it first);
     /// [`RunError::LogTooNew`] for a log this build cannot read, which is left untouched.
     pub async fn abandon(&self, id: &RunId, reason: impl Into<String>) -> Result<(), RunError> {
         let reason = reason.into();
@@ -379,7 +383,7 @@ impl<S: Storage> DurableAgent<S> {
                 id,
                 &lease.fence,
                 raw.last().map_or(Seq::ZERO, |event| event.seq),
-                close_open(&raw)?,
+                close_open(&raw),
                 failure(FailureKind::Abandoned, reason),
                 None,
             )
@@ -675,7 +679,7 @@ impl<S: Storage> DurableAgent<S> {
                 &writer.run,
                 &writer.fence,
                 after,
-                close_open(&raw)?,
+                close_open(&raw),
                 failure.clone(),
                 writer.progress.as_ref(),
             )

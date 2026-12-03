@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -208,6 +208,19 @@ impl Clock for KillClock {
 pub struct Node {
     storage: MemoryStorage,
     dead: Arc<AtomicBool>,
+    calls: Arc<Calls>,
+}
+
+/// What a [`Node`] is doing and what it was answered, for [`Process::take`].
+#[derive(Default)]
+struct Calls {
+    /// The events of the append under way, from its first poll until the storage
+    /// answers: an append the take began before a suspend, which may still commit.
+    appending: AtomicUsize,
+    /// The acquires answered `Held`.
+    held: AtomicUsize,
+    /// The acquires answered `Taken`.
+    taken: AtomicUsize,
 }
 
 impl Node {
@@ -237,9 +250,13 @@ impl Storage for Node {
         events: &'a [NewEvent],
     ) -> WasmBoxedFuture<'a, Result<Seq, StorageError>> {
         Box::pin(async move {
+            self.calls.appending.store(events.len(), Ordering::SeqCst);
             YieldNow::default().await;
-            self.alive()?;
-            let result = self.storage.append(run, fence, after, events).await;
+            let result = match self.alive() {
+                Ok(()) => self.storage.append(run, fence, after, events).await,
+                Err(error) => Err(error),
+            };
+            self.calls.appending.store(0, Ordering::SeqCst);
             self.died_of(&result);
             YieldNow::default().await;
             result
@@ -269,9 +286,16 @@ impl Storage for Node {
         Box::pin(async move {
             YieldNow::default().await;
             self.alive()?;
-            self.storage
+            let acquired = self
+                .storage
                 .acquire(run, owner, ttl_ms, now_ms, reclaim)
-                .await
+                .await?;
+            let count = match &acquired {
+                Acquired::Held { .. } => &self.calls.held,
+                Acquired::Taken(_) => &self.calls.taken,
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(acquired)
         })
     }
 
@@ -360,6 +384,9 @@ pub struct Take {
     pub ended: Option<Result<PromptResponse, RunError>>,
     /// What the cut's `suspend` returned.
     pub suspended: Option<Result<(), RunError>>,
+    /// Another worker held the lease, and it ended without taking it: it was cut while
+    /// it waited for the lease.
+    pub waited_for_lease: bool,
     /// Its progress, when streamed.
     pub progress: Vec<Progress>,
 }
@@ -392,6 +419,7 @@ pub struct Process<'w> {
     /// The agent.
     pub agent: DurableAgent<Node>,
     dead: Arc<AtomicBool>,
+    calls: Arc<Calls>,
     world: &'w World,
 }
 
@@ -447,8 +475,20 @@ impl Process<'_> {
     }
 
     /// One take of the world's run, polled to its end unless `cut` cuts it.
+    ///
+    /// A take that was suspended while it ran commits no new intent, nor `RunStarted`
+    /// or `RunResumed`, after the signal, except in an append it had begun.
     pub fn take(&self, mode: Mode, entry: Entry, cut: Cut) -> Take {
         let storage = &self.world.storage;
+        let calls = &self.calls;
+        calls.appending.store(0, Ordering::SeqCst);
+        let (held, taken) = (
+            calls.held.load(Ordering::SeqCst),
+            calls.taken.load(Ordering::SeqCst),
+        );
+        // The events stored when the signal was raised, with those of an append under
+        // way.
+        let mut signalled = None;
         let mut pending = self.begin(mode, entry);
         if let Cut::Fault(n, fault) = cut {
             storage.fail_append(storage.appends() + n, fault);
@@ -466,7 +506,12 @@ impl Process<'_> {
                     // The first poll raises the signal.
                     match future.as_mut().poll(&mut cx) {
                         Poll::Ready(result) => suspended = Some(result),
-                        Poll::Pending => suspend = Some(future),
+                        Poll::Pending => {
+                            signalled = Some(
+                                self.world.stored().len() + calls.appending.load(Ordering::SeqCst),
+                            );
+                            suspend = Some(future);
+                        }
                     }
                     if let Cut::SuspendThenFault(_, fault) = cut {
                         storage.fail_append(storage.appends() + 1, fault);
@@ -495,12 +540,31 @@ impl Process<'_> {
                 Poll::Pending => panic!("suspend did not return once its take ended"),
             }
         }
+        if let Some(from) = signalled
+            && let Some(event) = self.world.events().iter().skip(from).find(|event| {
+                // A safe call run again continues the call that was interrupted.
+                match event {
+                    Event::RunStarted(_) | Event::RunResumed(_) | Event::ModelCallStarted(_) => {
+                        true
+                    }
+                    Event::ToolCallStarted(started) => started.attempt == 1,
+                    _ => false,
+                }
+            })
+        {
+            panic!(
+                "after its suspend, the take committed {}: {cut:?}",
+                event.kind()
+            );
+        }
         Take {
             mode,
             cut,
             polls,
             ended,
             suspended,
+            waited_for_lease: calls.held.load(Ordering::SeqCst) > held
+                && calls.taken.load(Ordering::SeqCst) == taken,
             progress,
         }
     }
@@ -607,13 +671,16 @@ impl World {
             .default_max_turns(4)
             .build();
         let dead = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Calls::default());
         let node = Node {
             storage: self.storage.clone(),
             dead: dead.clone(),
+            calls: calls.clone(),
         };
         Process {
             agent: DurableAgent::new(agent, node, self.options.clone()).unwrap(),
             dead,
+            calls,
             world: self,
         }
     }
@@ -922,10 +989,16 @@ impl References {
             .unwrap() as u64
             + 1;
 
-        let cut = World::new(shape, flaky, restart_limit);
+        // A limit of 1 would end the told run at its restart: it runs with a limit of
+        // 2, and its `RunStarted` is given the limit of the runs it is compared with.
+        let cut = World::new(shape, flaky, restart_limit.max(2));
         cut.storage.fail_append(intent, AppendFault::AfterCommit);
-        let told = cut.reference(&cut.run(&Schedule::new(mode)));
+        let mut told = cut.reference(&cut.run(&Schedule::new(mode)));
         assert_eq!(told.output, NOT_CONFIRMED);
+        let Some(Event::RunStarted(started)) = told.events.first_mut() else {
+            unreachable!()
+        };
+        started.options.restart_limit = restart_limit;
         assert!(
             cut.probe
                 .seen()

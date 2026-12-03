@@ -12,7 +12,7 @@ mod common;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use common::world::*;
-use rig_durable::{AppendFault, Event};
+use rig_durable::{AppendFault, Event, RunError};
 
 const FAULTS: [AppendFault; 2] = [AppendFault::BeforeCommit, AppendFault::AfterCommit];
 const MODES: [Mode; 2] = [Mode::Unary, Mode::Streamed];
@@ -59,6 +59,11 @@ impl Script {
     /// Runs `schedule` with `faults` in a new world and checks it against the unbroken
     /// runs of its last mode.
     fn check(&self, schedule: &Schedule, faults: &[(u64, AppendFault)]) -> Verdict {
+        self.run(schedule, faults).0
+    }
+
+    /// [`check`](Self::check), with the takes.
+    fn run(&self, schedule: &Schedule, faults: &[(u64, AppendFault)]) -> (Verdict, Ran) {
         let world = World::new(self.shape, self.flaky, self.restart_limit);
         for &(n, fault) in faults {
             world.storage.fail_append(n, fault);
@@ -71,7 +76,7 @@ impl Script {
         };
         let mixed = ran.takes.iter().any(|take| take.mode != last);
         match world.check(&ran, references, mixed) {
-            Ok(verdict) => verdict,
+            Ok(verdict) => (verdict, ran),
             Err(error) => panic!(
                 "{error}\nschedule {schedule:?}, faults {faults:?}\nkinds {:?}\ntakes {:#?}",
                 world.events().iter().map(Event::kind).collect::<Vec<_>>(),
@@ -105,6 +110,17 @@ fn faults_once(script: &Script, schedule: &Schedule) -> Tally {
         }
     }
     tally
+}
+
+/// The second take of `ran`, if the first was cut, ended uncut: a matrix's last second
+/// cut is past every poll of the second take.
+fn second_take_uncut(ran: &Ran, schedule: &Schedule) {
+    if let Some(take) = ran.takes.get(1) {
+        assert!(
+            take.ended.is_some() && take.suspended.is_none(),
+            "the second take was cut at its last poll: {schedule:?}\n{take:#?}"
+        );
+    }
 }
 
 /// Two faults: the first at any append, the second at any of the `span` appends after
@@ -208,13 +224,15 @@ fn two_drops_at_any_polls() {
         };
         let polls = script.first(&schedule).polls;
         // Every first drop; the second take, which polls more than the first as it
-        // reads and replays the log, at every third poll.
+        // reads and replays the log, at every third poll, the last one past its end.
+        let seconds: Vec<usize> = (1..=polls + 20).step_by(3).collect();
         for first in 1..=polls {
-            for second in (1..=polls + 20).step_by(3) {
-                script.check(
-                    &schedule.clone().cut([Cut::Drop(first), Cut::Drop(second)]),
-                    &[],
-                );
+            for &second in &seconds {
+                let schedule = schedule.clone().cut([Cut::Drop(first), Cut::Drop(second)]);
+                let (_, ran) = script.run(&schedule, &[]);
+                if Some(&second) == seconds.last() {
+                    second_take_uncut(&ran, &schedule);
+                }
             }
         }
     }
@@ -222,7 +240,12 @@ fn two_drops_at_any_polls() {
 
 #[test]
 fn a_suspend_at_any_poll_changes_nothing() {
-    for script in [Script::section8(), Script::three_turns()] {
+    // A limit of 1: a resume after a suspend that were counted as a restart would end
+    // the run with `RestartLimit`.
+    for script in [
+        Script::new(Shape::Section8, false, 1),
+        Script::new(Shape::ThreeTurns, true, 1),
+    ] {
         for mode in MODES {
             for same_value in [false, true] {
                 let schedule = Schedule {
@@ -235,7 +258,7 @@ fn a_suspend_at_any_poll_changes_nothing() {
                     let verdict = script.check(&schedule, &[]);
                     // Exactly the unbroken run: the tools ran once each, the model was
                     // told nothing, and no restart was counted.
-                    assert!(!verdict.told, "{schedule:?}");
+                    assert!(!verdict.told && !verdict.restart_limit, "{schedule:?}");
                     assert_eq!(verdict.counted, 0, "{schedule:?}");
                     assert_eq!((verdict.appends, verdict.searches), (1, 1), "{schedule:?}");
                     suspended += usize::from(verdict.suspends > 0);
@@ -248,23 +271,60 @@ fn a_suspend_at_any_poll_changes_nothing() {
 
 #[test]
 fn two_suspends_change_nothing() {
-    let script = Script::section8();
+    // A limit of 1, as above.
+    let script = Script::new(Shape::Section8, false, 1);
     for mode in MODES {
         let schedule = Schedule {
             same_value: true,
             ..Schedule::new(mode)
         };
         let polls = script.first(&schedule).polls;
+        let seconds: Vec<usize> = (1..=polls + 20).step_by(4).collect();
         for first in (1..=polls).step_by(2) {
-            for second in (1..=polls + 20).step_by(4) {
+            for &second in &seconds {
                 let schedule = schedule
                     .clone()
                     .cut([Cut::Suspend(first), Cut::Suspend(second)]);
-                let verdict = script.check(&schedule, &[]);
-                assert!(!verdict.told && verdict.counted == 0, "{schedule:?}");
+                let (verdict, ran) = script.run(&schedule, &[]);
+                assert!(
+                    !verdict.told && !verdict.restart_limit && verdict.counted == 0,
+                    "{schedule:?}"
+                );
                 assert_eq!((verdict.appends, verdict.searches), (1, 1), "{schedule:?}");
+                if Some(&second) == seconds.last() {
+                    second_take_uncut(&ran, &schedule);
+                }
             }
         }
+    }
+}
+
+#[test]
+fn a_suspend_ends_a_wait_for_the_lease() {
+    // A dropped take's lease is not released: the next process waits for it to expire,
+    // and is suspended at any poll, also during that wait, which writes nothing.
+    let script = Script::section8();
+    for mode in MODES {
+        let schedule = Schedule::new(mode);
+        let polls = script.first(&schedule).polls;
+        let mut waits = 0;
+        for first in (1..=polls).step_by(2) {
+            for second in 0..=12 {
+                let schedule = schedule
+                    .clone()
+                    .cut([Cut::Drop(first), Cut::Suspend(second)]);
+                let (_, ran) = script.run(&schedule, &[]);
+                waits += ran
+                    .takes
+                    .iter()
+                    .filter(|take| {
+                        take.waited_for_lease
+                            && matches!(take.ended, Some(Err(RunError::Suspended)))
+                    })
+                    .count();
+            }
+        }
+        assert!(waits > 0, "{mode:?}: no suspend ended a wait for the lease");
     }
 }
 

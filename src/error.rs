@@ -31,7 +31,8 @@ pub enum RunError {
     #[error("the run is being driven in this process")]
     Busy,
     /// [`DurableAgent::suspend`](crate::DurableAgent::suspend) stopped the run. It is
-    /// open, and `resume` continues it.
+    /// open, and `resume` continues it. From `abandon`, the suspend ended its wait for
+    /// the lease, and nothing was written.
     #[error("the run was suspended")]
     Suspended,
     /// The log does not match the run that this build replays from it: the next

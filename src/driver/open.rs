@@ -162,21 +162,18 @@ struct Head {
 
 /// The event that closes the intent left open at the end of the stored log, read from
 /// its head: `ModelCallInterrupted`, or `ToolCallInterrupted` with the interrupted
-/// result.
-pub(crate) fn close_open(raw: &[StoredEvent]) -> Result<Option<Event>, RunError> {
+/// result. `None` when no intent is open, and also when the open intent's head does
+/// not parse: the run then ends with `RunFinished` alone, so a corrupt row cannot keep
+/// it from ending.
+pub(crate) fn close_open(raw: &[StoredEvent]) -> Option<Event> {
     for event in raw.iter().rev() {
         let open = match event.kind.as_str() {
             kind::RUN_RESUMED => continue,
             kind::MODEL_CALL_STARTED | kind::TOOL_CALL_STARTED => event,
-            _ => return Ok(None),
+            _ => return None,
         };
-        let head: Head = serde_json::from_str(&open.body).map_err(|source| {
-            RunError::Decode(DecodeError::Json {
-                seq: open.seq,
-                source,
-            })
-        })?;
-        return Ok(Some(if open.kind == kind::MODEL_CALL_STARTED {
+        let head: Head = serde_json::from_str(&open.body).ok()?;
+        return Some(if open.kind == kind::MODEL_CALL_STARTED {
             Event::ModelCallInterrupted(ModelCallInterrupted {
                 turn: head.turn,
                 attempt: head.attempt,
@@ -188,9 +185,9 @@ pub(crate) fn close_open(raw: &[StoredEvent]) -> Result<Option<Event>, RunError>
                 attempt: head.attempt,
                 answer: Some(interrupted(&head.name)),
             })
-        }));
+        });
     }
-    Ok(None)
+    None
 }
 
 /// Decodes every stored event.
@@ -412,14 +409,14 @@ mod tests {
         // Unknown fields, as a later Rig's request would add, do not matter.
         log[1].body = log[1].body.replacen('{', "{\"unknown\":true,", 1);
         assert!(matches!(
-            close_open(&log).unwrap(),
+            close_open(&log),
             Some(Event::ModelCallInterrupted(ModelCallInterrupted {
                 turn: 2,
                 attempt: 3
             }))
         ));
         let log = [stored(1, &started()), stored(2, &tool), stored(3, &resumed)];
-        let Some(Event::ToolCallInterrupted(closed)) = close_open(&log).unwrap() else {
+        let Some(Event::ToolCallInterrupted(closed)) = close_open(&log) else {
             panic!("not closed")
         };
         assert_eq!((closed.turn, closed.index, closed.attempt), (1, 1, 1));
@@ -429,10 +426,10 @@ mod tests {
                 .contains("`append_to_note` was running")
         );
         let suspended = Event::RunSuspended(RunSuspended {});
-        assert!(
-            close_open(&[stored(1, &started()), stored(2, &suspended)])
-                .unwrap()
-                .is_none()
-        );
+        assert!(close_open(&[stored(1, &started()), stored(2, &suspended)]).is_none());
+        // A head that does not parse leaves the intent unclosed rather than failing.
+        let mut log = [stored(1, &started()), stored(2, &tool)];
+        log[1].body = "{\"turn\":".into();
+        assert!(close_open(&log).is_none());
     }
 }

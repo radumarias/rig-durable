@@ -90,10 +90,6 @@ impl<S: Storage> Take<'_, S> {
                             return Err(Stop::Suspend(close));
                         }
                     }
-                    // Suspended before a new intent: nothing more is sent.
-                    if self.watch.suspending() {
-                        return Err(Stop::Suspend(close));
-                    }
                     self.live_model_attempt(run, recorded_turn, attempt, close, &prompt, &history)
                         .await?;
                 }
@@ -262,6 +258,11 @@ impl<S: Storage> Take<'_, S> {
         } else {
             None
         };
+        // Suspended before a new intent, also while the request was prepared: nothing
+        // more is sent.
+        if self.watch.suspending() {
+            return Err(Stop::Suspend(close));
+        }
         let started = Event::ModelCallStarted(ModelCallStarted {
             turn,
             attempt,
