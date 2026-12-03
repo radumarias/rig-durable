@@ -1887,3 +1887,244 @@ renewal finds the lease taken, and section 24's R7 (a backoff longer than the TT
 kill tests in which a second worker takes a run over, also from a worker frozen between
 an intent and its effect, and exactly-once when `Safe` attempts of one key overlap. The
 kill tests' processes never overlap, and every cut releases the lease or lets it expire.
+
+## 26. Plan for D-07
+
+Row D-07: "Exactly-once across workers: the lease renewed while a run is active, and kill
+tests in which a second worker takes a run over, also from a worker frozen between a
+tool call's intent and its effect". Done when: "In the kill tests no tool not safe to
+repeat runs twice, and a safe one is repeated only under the same idempotency key, also
+when a second worker takes a run over; a second worker cannot take a run whose lease is
+being renewed, and takes it over only once the lease has lapsed".
+
+This section is the plan for the advisor's review. Once built, it becomes "Changes made
+by D-07", with the review's points. The row, TASKS.md and issue #7 do not change.
+
+### 26.1 Renewal
+
+- **Beside the whole take, not inside each wait.** `drive` takes the lease, then polls
+  the take and a renewal loop together with `futures::future::select`, the take first,
+  until the take ends, and then releases. Section 25 placed renewal in `Watch::run`,
+  beside each wait. Beside the whole take it also covers the take's own storage calls
+  (its second load, `RunResumed`, every append, `finish`), which are awaits on a backend
+  with real latency; it keeps its state in one future instead of sharing it between
+  waits; and `Watch::run` stays the one helper for `suspend`. Nothing is lost against
+  section 25's place: a ready step is polled before the renewal, and the loop is polled
+  only while the take is pending, so with backends whose calls finish in one poll it
+  runs at the waits, as it would inside `Watch::run` (question 3). `abandon` holds its
+  lease through the same helper, so one lease helper serves `start`, `resume`, `abandon`
+  and renewal (section 24's R5).
+- **The loop.** Every `max(lease_ttl_ms / 3, 1)` ms on the clock it calls
+  `renew(lease, ttl, now)`. `Some(lease)`: it keeps the new lease and sleeps again.
+  `None`: the row holds another owner or epoch, and the loop ends the take with
+  `RunError::LeaseLost`. The take's future is dropped where it is (a model call, a tool,
+  a backoff, an append), as a crash there would drop it. `Err`: the take ends with that
+  storage error, as for every storage error during a run (section 12; question 1).
+  After each renewal the loop yields once, so that a clock whose sleeps are ready at
+  once, like the tests' `TestClock`, renews once per poll instead of spinning.
+- **A backoff longer than the TTL** (section 24's R7) is a wait of the take, so the lease
+  is renewed through it, as through a model or tool call longer than the TTL. The
+  backoff itself does not change.
+- **`suspend_grace_ms`** no longer needs to stay below `lease_ttl_ms`: the lease is
+  renewed through the grace. Its docs, and the crate docs' sentence on unrenewed leases,
+  change.
+- **Release.** The loop is dropped when the take ends, before `release`, so a take never
+  renews after its release. A backend whose dropped `renew` still lands afterwards would
+  revive the released lease until it expires; that costs a waiting worker one TTL and
+  nothing else, since the epoch is unchanged.
+- **`LeaseLost`** now means: a renewal found the lease taken, or an append was fenced.
+  Either way the take wrote nothing after the takeover. A `suspend` waiting on such a
+  take returns `Ok(())`, as for any end of the take.
+- **Unchanged:** the `Storage` trait and its contract, the events, the steps, and the
+  wait for a held lease. A waiting worker sleeps until the expiry it was told and asks
+  again, so while the holder renews it keeps being told `Held`.
+
+### 26.2 Fencing and epochs
+
+These invariants hold for any number of workers, frozen, overlapping or with clocks
+that disagree:
+
+- **E1.** A run's epoch never decreases. Every `acquire` that takes the lease raises it
+  by one; `renew` and `release` keep it; `delete` keeps the row (sections 11 and 12,
+  tested by D-04).
+- **E2.** A take's fence, its owner and epoch, is fixed from its `acquire` to its end.
+  Every append of the take carries it, and the storage accepts the append only if the
+  row holds that fence and the run's last seq is the one given, both read in the
+  append's own transaction.
+- **E3.** So a log is written in takes of increasing epoch. Once take `e + 1` has
+  acquired, no append of an earlier take is accepted, and take `e + 1` reads the whole
+  log under its lease (its second look) before it appends anything. Each take of an
+  open run writes `RunResumed { owner, epoch }` first, so the epochs of a log's
+  `RunResumed` events strictly increase.
+- **E4.** A take renews only through `renew`, which succeeds only while the row holds the
+  take's fence, also after expiry if nobody took the lease. After another take
+  acquired, every renewal answers `None` and every append `Fenced`: the take stops with
+  `LeaseLost` at the first of them, and its `release` leaves the new holder's row alone.
+- **E5.** An effect is started only by the take that committed its intent, after the
+  append returned `Ok`, which it does only while that take holds the lease. An `Unsafe`
+  call has one intent, attempt 1, since a take that finds it open closes it with an
+  answer: it is started at most once, whichever workers ran, froze or overlapped. A
+  `Safe` call is started at most once per recorded attempt, every attempt with the
+  call's key, possibly at the same time as another attempt (section 7). A model request
+  is sent at most once per recorded attempt.
+- **E6.** Exclusion depends on clocks. Another worker takes the lease only when its
+  `now` reaches the holder's `expires_at`, the `now` of the holder's last renewal plus
+  the TTL, or after a release. A holder that is polled renews every third of the TTL, so
+  as long as the delay of a renewal plus the clocks' disagreement stays under two thirds
+  of the TTL, nobody else can take the run. A holder frozen or blocked for longer, or
+  clocks that disagree by more, let another worker take it, and E1 to E5 still hold.
+
+Promise 2 rests on E2, E3 and E5 and the replay classes, never on E6 (section 11).
+
+### 26.3 The D-02 review's lease points
+
+Section 19, point 3:
+
+- **Release keeps the epoch.** Unchanged, and relied on: the take after a release, by
+  any worker, is the next epoch, so a fence held by a worker that released or lost its
+  lease is never accepted again. A take that lost its lease still releases on its way
+  out, which does nothing (E4), and renewal never runs after the release (26.1). The
+  two-worker tests check that `RunResumed` epochs increase across releases and
+  takeovers, and that the second worker's lease outlives the first worker's release.
+- **Re-taking your own lease is explicit.** Renewal goes through `renew`, never
+  `acquire`, and a take never acquires a second time. The only way to take a lease the
+  same owner holds is `acquire(.., reclaim: true)` when a take begins: always for a
+  value with a fresh owner id, where the busy set refuses a second take of the run in
+  that value, and for a stable id only with `reclaim_own_leases`. A re-take raises the
+  epoch, so any older take of the same owner is fenced and its next renewal answers
+  `None`. Test T4.
+- **Safety never depends on clocks.** The clock schedules renewals and the waits for a
+  held lease, and gives the `now` with which the storage decides expiry. Whether an
+  append is accepted and whether a call may run again never read it: a take whose lease
+  has lapsed by its own clock goes on until a renewal or an append says the lease was
+  taken (E4), and E5 holds with any clocks. The tests freeze a worker past its expiry
+  (T2) and run two workers whose clocks disagree by more than the TTL (T3).
+
+### 26.4 How a frozen worker is simulated
+
+A worker is a process of the kill world, a `DurableAgent` value over its own storage
+handle, and its take is a future polled by hand (`Process::begin`, section 25). A frozen
+worker is one whose take is kept but not polled, while the clock moves on and the other
+worker runs; thawing it means polling it again. That is how a process stopped by the
+operating system, a paused virtual machine or a blocked thread looks to everyone else:
+it does nothing, holds no lock, and when it wakes it goes on from what it believed
+before. The world's storage handle yields before each call and after each append, the
+tools after their effect, the model before its reply and before each frame, and the
+clock in each sleep, so freezing after any poll stops the worker at every await point:
+in an append before it commits, after an intent and before its effect, after an effect
+and before its outcome, in a model call, a backoff, a renewal, and after `RunFinished`
+before the take returns.
+
+These tests use a tick clock, shared by the processes of a world: time moves only when
+the test moves it, and a sleep ends at the first poll after the time reached its end.
+They run in rounds: each worker that is not frozen is polled once, then the time moves
+one tick. The lease lasts 30 ticks and is renewed every 10. The flaky model's backoff is
+40 ticks, longer than the lease. A slow world makes each tool call and each model reply
+last 60 ticks. The kill tests of D-06 keep their clock, whose sleeps move the time.
+
+On a thaw the take is polled before the renewal, so a worker frozen between an intent
+and its effect starts the effect before it learns that the lease was taken, as section
+11's worked case says. Polling a due renewal first would stop a worker frozen at an
+await point before its effect, but not one frozen inside a poll, which is where a
+synchronous backend's commit and the start of the effect sit; it would give no
+guarantee, so the take stays first.
+
+### 26.5 The two-worker tests
+
+A holds the run first and B is the second worker: two processes over one storage, model,
+tools and clock, each with its own owner id (`owner: None`). Each schedule runs for both
+scripts of section 25 (section 8's two calls, and three turns with the flaky model),
+unary and streamed, with B taking the run by `resume` when `open_runs` lists it and by
+`start` otherwise.
+
+- **T1. B cannot take a run whose lease is being renewed.** A drives the slow world's
+  run and is polled every round; each of its steps and its backoffs lasts longer than
+  the TTL. B arrives at a spread of rounds (before A's `RunStarted`, in a model call, in
+  a tool call, in a backoff), by `start`, or once the run exists by `resume` or
+  `abandon`, and is polled every round. B is answered `Held` at every try until A releases; then it takes the lease,
+  finds the run finished and returns A's answer, and `abandon` returns `Ok(())` having
+  written nothing. The log holds no `RunResumed`, and no gap between A's lease writes
+  exceeds a third of the TTL by more than a round. Disabled renewal must fail this test;
+  that is checked once by hand and reported in the pull request.
+- **T2. A frozen, B takes over: the matrix.** A runs alone and is frozen after its poll
+  `n`, for every `n` of an unbroken run. B arrives in the next round and is polled every
+  round; A is thawed at B's poll `m`, for `m` on a grid of B's polls that ends past B's
+  end. B takes the lease at its first try at or after A's last renewal plus the TTL,
+  within two rounds of it, and never before, unless A, thawed first, renewed it again
+  (or at once, when A was frozen before it took the lease).
+  By `m`, A thaws:
+  - before its lease lapsed, or after it lapsed but before B took it: A renews (a
+    renewal after expiry succeeds while nobody took the lease) and goes on; B waits again
+    and later returns A's answer;
+  - after B took the lease and before B's `RunResumed`, while B replays, while B runs
+    again the step A was in, or after B finished: A's next renewal or append fails, and A
+    returns `LeaseLost` having written nothing after B's take. A worker frozen between an
+    intent and its effect starts the effect when it thaws: an `Unsafe` call that B
+    answered "interrupted" runs once, by A; a `Safe` call that B ran again runs twice,
+    under one key.
+- **T3. Clocks that disagree.** B's clock is ahead of A's by twice the TTL. B arrives
+  after each poll of A, takes the lease at once from a renewing A, and both are polled
+  every round, in either order. A stops with `LeaseLost` at its next renewal or append.
+  Exclusion fails, as it must without one clock, and nothing runs twice.
+- **T4. One owner id in two values.** With a stable `owner` and
+  `reclaim_own_leases: false`, the second value waits for the renewed lease as any other
+  worker does. With `true`, a misconfiguration without a lock, it takes the lease at
+  once, and the first take stops with `LeaseLost` at its next renewal or append.
+  Nothing runs twice either way.
+- **T5. The row's case, by name.** A frozen right after the intent of `append_to_note`
+  committed, before the tool ran. B takes over, answers the call "interrupted" and ends
+  the run with "I could not confirm ...". A thaws, runs `append_to_note` once, and
+  returns `LeaseLost`. The same with `search_notes`: B runs it again under `kill/1/0`,
+  A runs it too under the same key, and the answer is the unbroken run's. These tests
+  assert the exact log.
+- **T6. Seeded random duels.** 300 fixed seeds. Each round each worker is polled or
+  skipped at random, so either may freeze, more than once, for random stretches; a
+  worker whose take ends with `LeaseLost` takes the run again, as a host would; modes and
+  entries are random.
+
+The oracle is section 25's, run on the final log and on what both workers did, with
+these checks added:
+
+- `append_to_note` ran at most once across both workers, and once unless the model was
+  told it may not have taken effect or the restart limit ended the run;
+- every run of a tool had a recorded intent, a tool ran no more often than its intents,
+  and every run of one call carried the one key of that call;
+- the model was sent no more requests than there are model intents;
+- the `RunResumed` epochs strictly increase (E3), and every append of A that the
+  storage accepted came before B's take;
+- A returned `LeaseLost` or the run's recorded outcome, B the run's recorded outcome,
+  and no take any other error;
+- B took the lease no earlier than A's last renewal plus the TTL, or A's release, on the
+  shared clock;
+- a takeover counts as a restart (B's `RunResumed` follows no `RunSuspended`), which
+  section 25's restart check already covers.
+
+Also changed: `tests/agent.rs`'s takeover test relied on the lease running out during a
+tool; it becomes a frozen worker taken over, A not polled while B acquires after A's
+last renewal plus the TTL. Unit tests of the loop: a renewal every third of the TTL
+while the take is pending; `LeaseLost` on `None`, with the take dropped; a storage
+error; a ready take polled before a due renewal; no spin with a clock whose sleeps are
+ready at once.
+
+### 26.6 Known edges and questions
+
+- **A late original after the model tries again.** A frozen worker can start an
+  `Unsafe` call after the new holder told the model it "may or may not have taken
+  effect". If the model then checks, finds nothing and calls the tool again, that is a
+  new call with a new key, and both can take effect. Promise 2 is per call and holds,
+  but "check before trying again" cannot see an original that has not happened yet.
+  Only the effect itself can be fenced: the take's fence in the tool context, which the
+  outside system checks (a fencing token). Not built here (question 2).
+- A takeover counts as a restart, so workers that keep taking a run from each other
+  with no outcome between end it at `restart_limit`.
+- A waiting worker sleeps until the expiry it was told, so after the holder releases it
+  may wait up to one TTL more before it looks again.
+
+Questions for the advisor:
+
+1. A renewal that fails with a storage error: end the take, as planned and as every
+   other storage error does, or try again at the next interval, since the lease is still
+   good for two thirds of the TTL and a renewal writes nothing to the log?
+2. Put the take's fence in the tool context now, as a `ContextValue` beside
+   `IdempotencyKey`, or leave it to D-11 with the edge above stated in the docs?
+3. Renewal beside the whole take rather than inside `Watch::run`: agreed?
