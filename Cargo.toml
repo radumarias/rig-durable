@@ -30,11 +30,17 @@ unsafe_code = "forbid"
 missing_docs = "warn"
 
 [dependencies]
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
 rig-core = { version = "=0.47.2", default-features = false }
 rig-agent = { version = "=0.47.2", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+# Owner ids are drawn from the browser's crypto, as rig-core already does.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { version = "1.29.3", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `bundled` builds SQLite from source, so that CI and users need no system SQLite. The
@@ -53,6 +59,8 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 
 [dev-dependencies]
 futures = { version = "0.3.34", default-features = false, features = ["executor"] }
+http = "1.6.0"
+rig-agent = { version = "=0.47.2", default-features = false, features = ["test-utils"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3.27.0"

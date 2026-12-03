@@ -4,20 +4,30 @@
 //! log before it takes effect. After a restart the run is replayed from the log and
 //! continues where it stopped, and no tool call runs twice.
 //!
-//! This release holds the core types: the identity types ([`RunId`], [`Seq`],
-//! [`IdempotencyKey`]), the [`Event`]s of a run's log with their encoding and
-//! [`LOG_FORMAT`], the [`Storage`] trait, and [`MemoryStorage`]. With the `conformance`
+//! [`DurableAgent`] drives a Rig agent's runs itself, through Rig's
+//! `AgentRun` state machine: it appends each prompt, model call and tool call to the
+//! run's log as an [`Event`] before acting on it, and each outcome before using it. A tool
+//! finds the call's [`IdempotencyKey`] in its `ToolContext`.
+//!
+//! The log is kept by a [`Storage`]. [`MemoryStorage`] keeps it in memory. With the
+//! `sqlite` feature, on native targets, [`SqliteStorage`] keeps it in a SQLite file. With
+//! the `browser` feature, on `wasm32` in a dedicated Web Worker, `OpfsStorage` keeps it in
+//! a SQLite file in the browser's Origin Private File System. With the `conformance`
 //! feature, the `conformance` module holds the suite that every [`Storage`] backend must
-//! pass. With the `sqlite` feature, on native targets, [`SqliteStorage`] keeps the log in
-//! a SQLite file. With the `browser` feature, on `wasm32` in a dedicated Web Worker,
-//! `OpfsStorage` keeps it in a SQLite file in the browser's Origin Private File System.
-//! The driver arrives in later releases. The design is in `docs/design.md` in the
-//! repository.
+//! pass.
+//!
+//! This release starts new runs and drives them live ([`DurableAgent::start`],
+//! [`DurableAgent::stream`]). Resuming a run after a restart comes in the next releases.
+//! The design is in `docs/design.md` in the repository.
 
 #![forbid(unsafe_code)]
 
+mod agent;
+mod clock;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+mod driver;
+mod error;
 mod event;
 mod id;
 mod memory;
@@ -42,6 +52,10 @@ compile_error!(
     "the `browser` feature is the OPFS backend and builds for wasm32 only; \
      do not use `--all-features` on a native target, list the features instead"
 );
+
+pub use agent::{DurableAgent, DurableOptions, Progress, RunInput};
+pub use clock::{Clock, SystemClock};
+pub use error::{BuildError, RunError};
 
 pub use event::{
     DecodeError, Event, FailureKind, LOG_FORMAT, ModelCallFinished, ModelCallInterrupted,
