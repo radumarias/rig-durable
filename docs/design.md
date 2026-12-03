@@ -2403,3 +2403,299 @@ on a new connection to the same server:
 - An unbroken run records both calls `Unsafe` and sends each call's key and token; an
   agent whose tools come from `McpClientHandler` through `ToolSink` records them
   `Unsafe` too.
+
+## 30. Changes made by D-15
+
+Row D-15: "Forking a run (later.md section 3): `DurableAgent::fork(from, turn, to)`
+copies the raw rows of the steps before turn `turn` into a new open run, found by a dry
+replay of the source, and returns the dropped calls; `RunStarted.fork`; the next free
+`LOG_FORMAT`, with an upcast; first, if not there yet, fixture logs in format 1 written
+by a build of the 0.1.0 tag". Done when: "A fork before the last turn of the two-tool
+run gives a second answer and runs no tool again, and returns the dropped calls; the
+source's stored rows are unchanged; a fork at an open intent is refused; a new call's
+key and fencing token carry the fork's `start`; a fork of a fork and a retried `fork`
+work; the kill tests pass on the fork; the 0.1.0 fixture logs, open and finished, still
+resume".
+
+This is the plan, written before the code. later.md section 3 is the design; this
+section fixes what it left open. The advisor reviews it before any code (30.10).
+
+### 30.1 The API
+
+```rust
+impl<S: Storage> DurableAgent<S> {
+    /// Makes run `to` from `from`: its steps before turn `turn`, copied. `to` is then an
+    /// open run, and `resume(to)` goes on with turn `turn`'s model call.
+    pub async fn fork(&self, from: &RunId, turn: u32, to: RunId) -> Result<Forked, RunError>;
+}
+
+#[non_exhaustive]
+pub struct Forked {
+    /// The tool calls of `from` at and after `turn`: in `from`'s log, not in `to`'s.
+    pub dropped: Vec<DroppedCall>,
+}
+
+#[non_exhaustive]
+pub struct DroppedCall {
+    pub turn: u32,
+    pub index: u32,
+    pub name: String,
+    pub replay: ToolReplay, // from the call's attempt 1
+    pub open: bool,         // its last attempt has no close in `from`'s log
+}
+
+pub enum RunError { /* .. */ ForkPoint { turn: u32 }, /* .. */ }
+```
+
+- One `DroppedCall` per call, not per attempt, in log order. Model calls are not
+  listed: they have no effect outside the run.
+- `turn` is Rig's turn number, from 1. A turn the dry replay never reaches, 0 included,
+  is `ForkPoint`.
+- `from == to` is `RunIdReused`, by the retry rule (30.6).
+- The errors, all with nothing written to `to` and nothing ever written to `from`:
+  `NotFound` (no event in `from`); `LogTooNew` (an event of `from` is too new);
+  `ModelUnavailable` and `ModelChanged` (the agent's model is not `from`'s, so `to`
+  could not be resumed); `Divergence` or `Incompatible` (the dry replay); `ForkPoint`;
+  `RunIdReused`; `Busy` (this value drives `to`); `Suspended` (a `suspend(to)` ended the
+  wait for `to`'s lease); `LeaseLost` and `Storage`.
+
+### 30.2 The event and the log format
+
+```rust
+pub struct RunStarted { /* the fields of section 4 and 27 */
+    /// `Some` for a run made by `fork`: where it came from. For people and tools that
+    /// read logs; no decision reads it.
+    pub fork: Option<ForkOrigin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ForkOrigin { pub run: RunId, pub start: String, pub turn: u32 }
+```
+
+- `LOG_FORMAT` becomes 2. Format 2 differs from format 1 in this field only. If D-16
+  merges first and takes 2, this row takes 3 (later.md section 7), and the upcast
+  below runs from both older formats.
+- Format 2 always writes `"fork"`, as `null` for a run that is not a fork.
+- **The upcast.** `StoredEvent::decode` reads a format 1 `run_started` with a private
+  `RunStartedV1`, the format 1 struct, with `deny_unknown_fields`, and upcasts it with
+  `fork: None`. So a format 1 body that holds a `fork` key is refused, as a body with
+  any unknown field is. A format 1 event of any other kind has the same struct in both
+  formats and is decoded as it is. This is section 13's rule: "decode with that
+  format's structs, then upcast".
+- A build of 0.1.0 reads only format 1. It refuses any run whose `RunStarted` this
+  build wrote, fork or not, as `LogTooNew`, and leaves it untouched (section 13).
+- A fork's log can hold events of two formats: its `RunStarted` and `RunSuspended` in
+  format 2, and the copied rows in the formats they were written in. Every reader
+  already checks the format per event.
+
+### 30.3 The dry replay
+
+`fork` loads `from` once, with no lease: the source is only read, and may be running.
+Then:
+
+1. **Look.** No event: `NotFound`. Every event's format: `LogTooNew`. `RunStarted`
+   decoded (`Incompatible` when it does not decode and was written by other versions),
+   and the agent's model bound and checked against it, as `look` does for a take.
+2. **Cut.** The rows before the first `model_call_started` of a turn `>= turn` are the
+   prefix. The turn is read from the row's head, without Rig types, as `close_open`
+   reads it. A trailing `run_finished` is never in the prefix: if no row is cut, the
+   prefix is the whole log less `RunFinished`. So the later turns of the source, which
+   the fork drops, need not decode in this build, and a finished source is replayed as
+   an open log.
+3. **Decode and grammar.** The prefix is decoded and checked with `Log::replay`, as a
+   resume checks a log. A prefix that ends in the middle of a `Safe` rerun's
+   transaction cannot occur, since the two events are one append. A prefix that ends
+   with a `Fatal` outcome cannot reach turn `turn` either; the grammar refuses it, and
+   that is reported as `ForkPoint`, not as a divergence (30.4).
+4. **Replay.** The machine is built from `RunStarted` as in every take, and
+   `Take::steps` runs with a new field, `fork_at: Some(turn)`. The model step of turn
+   `turn` returns at once, before it reads the log, with a new crate-private
+   `Stop::ForkPoint`. Every place where a step would act live returns
+   `Stop::Host(ForkPoint)` instead, before any wait or send: the model step's
+   `Next::Live`, and the tool step when the call's last attempt is open or there is
+   none. `Take::commit` refuses in a dry take as a second guard. `finish` is never
+   called. The take has an empty tool context and the busy entry's `Watch` of `to`.
+5. **Verdict.**
+
+   | The steps return | `fork` |
+   |---|---|
+   | `Stop::ForkPoint`, and no event other than `RunResumed` and `RunSuspended` unread | goes on: the fork point is found |
+   | `Stop::ForkPoint` with an event unread | `Divergence` at that event |
+   | `Done`, `Stop::Run` (the run would end before turn `turn`), or a live step | `ForkPoint { turn }` |
+   | `Stop::Host(Divergence)` or a decode error | `Divergence`, or `Incompatible` when `from` was written by other versions |
+
+   So an open intent before the fork point is refused: the tool step of an open call,
+   or the model step of an open call of an earlier turn, would act live. A model call
+   of turn `turn` itself that is open is not before the fork point: it is dropped, like
+   the rest of the turn.
+
+   A source that crashed after turn `turn - 1`'s last tool outcome, before turn
+   `turn`'s intent, reaches the fork point after its whole log: the machine asks for
+   turn `turn`, though the source never wrote it. That is a fork point. A source that
+   ended with a failure at turn `turn`, or at its restart limit or by `abandon` after
+   its last tool call of turn `turn - 1` was closed, reaches it too: the fork is a
+   retry from there (later.md section 3).
+
+The dry replay lives in `src/driver/fork.rs`, as a function over a `Take`; `fork` itself
+is in `src/agent/fork.rs`.
+
+### 30.4 What is copied, through `Storage`
+
+The rows the dry replay read, before its cursor, are copied: every `Model*` and `Tool*`
+row of the prefix, with its `format`, `kind`, `at_ms` and `body` as stored. They are
+never decoded and encoded again. `RunStarted`, `RunResumed` and `RunSuspended` are not
+copied. The fork is written in one `append` under `to`'s lease:
+
+| seq | Row | How it is made |
+|---|---|---|
+| 1 | `RunStarted` | `from`'s `RunStarted` body as JSON, with `start` set to a new start id and `fork` set to `{ run: from, start: from's start, turn }`; written in `LOG_FORMAT` |
+| 2 .. n | the copied rows | as stored in `from` |
+| n + 1 | `RunSuspended` | new, in `LOG_FORMAT` |
+
+- **`RunStarted` by JSON, not by its Rig types.** The prompt, history, spec, options,
+  model and versions are `from`'s values as `from` stored them, so a Rig type is not
+  serialised again by this build under `from`'s `versions`. The new body is decoded
+  before the append, as `commit` does for every event, so an unreadable one writes
+  nothing. `versions` stays `from`'s: the copied rows were written by those versions,
+  and a fork that does not replay in a later build is `Incompatible` with them.
+- **`RunSuspended` last.** The fork is a run stopped on purpose before turn `turn`. Its
+  first take's `RunResumed` then follows a `RunSuspended` and is not a restart (section
+  6), so a fork resumed with `restart_limit: 1` does not end at once. The grammar
+  allows it: no call is open at a fork point. `Progress::Replayed` of the first take
+  names it.
+- **Rows through `Storage`.** `NewEvent.kind` is a `&'static str`. A crate-private
+  `kind::of(&str) -> Option<&'static str>` maps a stored kind to its constant; a copied
+  row's kind is known, since the row decoded. `Storage` does not change.
+- **Keys and tokens.** A copied tool call is closed and never runs again, so its key is
+  never used. A new call in the fork gets `IdempotencyKey { run: to, start: fork's
+  start, .. }` and `FencingToken { run: to, start: fork's start, epoch }`, with the
+  epoch of the take that commits it: the first take after the fork's own is at least
+  epoch 2. Nothing in the driver changes for this: both are built from the take's
+  `RunStarted.start` and fence.
+- **Seqs.** The fork's seqs are its own, 1 to n + 1. A `Divergence` in the fork names
+  the fork's seq.
+
+### 30.5 Leases and the order of work
+
+1. Enter `to` in the busy map (`Busy`).
+2. Load `to` with no lease. If it has events, the retry rule (30.6) answers, with no
+   lease and nothing written.
+3. Load `from` and run 30.3. No lease is taken on `from`.
+4. Take `to`'s lease, waiting while another worker holds it, as a take does; a
+   `suspend(to)` ends the wait. The lease is renewed beside the rest, as in every take.
+5. Load `to` again under the lease. If it has events now, the retry rule answers.
+6. Append the rows after `Seq::ZERO`, release the lease, return the dropped calls.
+
+The dropped calls are read from `from`'s rows of turns `>= turn`, by their heads, with no
+Rig types: `turn`, `index`, `attempt`, `name` and `replay` of each `tool_call_started`,
+and whether a close follows the last attempt.
+
+### 30.6 The retry rule
+
+`fork` is retry-safe as `start` is. When `to` has events:
+
+- Its `RunStarted` is read as JSON. Its `fork` must be `{ run: from, turn, .. }`, else
+  `RunIdReused`. That covers a `to` that is not a fork, a fork of another run or turn,
+  and `from == to`.
+- If `from` has events, its `RunStarted.start` must be the origin's `start`, else
+  `RunIdReused`: `from` was deleted and its id started again, and this is not the fork
+  that was made. Then `Ok`, with the dropped calls read again from `from`.
+- If `from` has no event (deleted), `Ok` with an empty list (later.md section 3).
+- `to` is not read further: it may have been resumed, or finished, since.
+
+A fork whose append failed after it committed (`AfterCommit`) is found this way by the
+retry. A fork whose append did not commit left nothing, and the retry makes it.
+
+### 30.7 The fixture logs of 0.1.0
+
+No `v0.1.0` tag exists yet: the owner has not published. The logs are written by the
+merge commit of the release pull request, rig-durable #28, `993d13c`, whose crate
+version is 0.1.0. The tag will point there or to a commit with the same `src/`, since no
+code changed between them; the section says so, and a later row can rebuild the logs
+from the tag.
+
+- **The generator** is `tests/fixtures/format-1/generate.rs`. It is not compiled in
+  this tree: cargo builds only `tests/*.rs` and `tests/*/main.rs`. Its doc comment
+  says how to run it: check out `993d13c` in a separate worktree, copy the file in as
+  `tests/generate_fixtures.rs`, and run `cargo test --test generate_fixtures --
+  --ignored` with `FIXTURES_OUT` set to this directory. It uses that commit's own
+  `tests/common/world.rs`, so the rows are written by 0.1.0's driver and not by this
+  row's code.
+- **The logs**, one JSON file each, holding the run id, the commit and every stored row
+  (`seq`, `format`, `kind`, `at_ms`, `body`), all format 1, of section 8's run in the
+  kill world:
+
+  | File | Run |
+  |---|---|
+  | `finished-unary.json` | unbroken, `start` |
+  | `finished-streamed.json` | unbroken, `stream` |
+  | `open-unary.json` | killed with `append_to_note`'s intent open (`Unsafe`) |
+  | `open-streamed.json` | killed with turn 2's model call open |
+
+- **The test**, `tests/fixtures.rs`, appends the rows as stored into a `MemoryStorage`
+  under a lease, then resumes each log with the kill world's agent of this build: a
+  finished log returns its recorded answer and runs nothing; an open log ends with the
+  unbroken answer, or "I could not confirm ..." for the interrupted `append_to_note`,
+  with no tool run again and only the expected request sent. It also forks
+  `finished-unary` before turn 2 and resumes the fork: format 1 rows under a format 2
+  `RunStarted`.
+- The files are under `tests/`, which `Cargo.toml`'s `include` leaves out of the
+  package.
+
+### 30.8 Tests, by clause of "Done when"
+
+| Clause | Test |
+|---|---|
+| A fork before the last turn of the two-tool run gives a second answer and runs no tool again | `tests/fork.rs`: section 8's run to its end, forked before turn 2 and resumed, unary and streamed. The fork sends one model request, equal to the source's turn 2 request, and gets its answer; no tool runs. A model that numbers its replies shows the answer is a new one. The fork's normalised log equals the source's |
+| ... and returns the dropped calls | The same fork returns no dropped call; a fork before turn 1 returns both of turn 1's calls, `search_notes` `Safe` and `append_to_note` `Unsafe`, closed; a fork of a source killed in turn 2 after a fork point lists an open call |
+| The source's stored rows are unchanged | The source's rows, compared field by field before the fork, after it and after the fork's resume, also for a source that is open and resumed after the fork |
+| A fork at an open intent is refused | A source killed with `append_to_note`'s intent open (`Unsafe`) and one with `search_notes`'s open (`Safe`), forked before turn 2: `ForkPoint`, `to` has no event and no lease row, and nothing ran. Also: a turn past the run's end, turn 0, a source that does not exist, a source with a too-new event, another model, a source that diverges in its prefix |
+| A new call's key and fencing token carry the fork's `start` | A fork before turn 1, and the three-turn script forked before turn 2: every tool the fork runs sees a key and a token with `run: to` and the fork's `start`, not the source's, and the token's epoch is the take's |
+| A fork of a fork works | Fork A to B before turn 2, then B to C before turn 2, before and after B is resumed; C's origin names B; C resumes to the answer and runs no tool |
+| A retried `fork` works | The same `fork` twice: `Ok` both times, the same dropped calls, `to`'s rows unchanged by the second. A fault after the fork's append committed, then the retry: `Ok`. A fault before it committed, then the retry: the fork is made. Another origin, another turn, a `to` that is a plain run and `from == to`: `RunIdReused`. The source deleted: `Ok`, empty. The source deleted and started again: `RunIdReused` |
+| The kill tests pass on the fork | `tests/kill.rs`: for each script and each fork point (section 8's turns 1 and 2, the three-turn script's turns 1 to 3), unary and streamed, the source is run unbroken by one process, forked, and the fork is driven by the schedules of section 25: a crash at each append with both faults, a drop after each poll, and a suspend after each poll, the suspends with `restart_limit: 1`. The oracle is section 25's against the unbroken run, with the tools' probe counting from the fork on and the fork's `RunStarted` compared without `start` and `fork` |
+| The 0.1.0 fixture logs, open and finished, still resume | `tests/fixtures.rs` (30.7) |
+
+Also: unit tests of the upcast (a format 1 `RunStarted` reads with `fork: None`; a
+format 1 body with `fork` is refused; format 2 round-trips with and without an origin),
+of `kind::of`, of the cut and of the dropped calls read from heads. `tests/events.rs`
+checks that a new run's `RunStarted` has `fork: null` and format 2.
+
+### 30.9 Docs
+
+The docs of `fork`, `Forked`, `DroppedCall`, `ForkOrigin` and `RunError::ForkPoint`
+state: the fork point; that effects are not undone, so a host forks after the last
+effect it wants kept, and may warn about the dropped calls; that the fork keeps the
+source's model; that it is retry-safe. The README gains a short "Forking a run" part.
+The CHANGELOG's Unreleased section lists the method, the field, the error and log
+format 2, with the note that 0.1.0 refuses a log written by this version.
+
+### 30.10 Questions for the advisor
+
+1. **`RunSuspended` as the fork's last row** (30.4). Without it, a fork's first resume
+   counts as a restart, so `restart_limit: 1` ends every fork at once. later.md said
+   neither `RunResumed` nor `RunSuspended` is copied; this writes a new one. Agree?
+2. **`RunStarted` by JSON patch** (30.4), keeping `from`'s `versions`, against building
+   it from the decoded struct with this build's `Versions::current()`. The patch keeps
+   the Rig values as stored and keeps `Incompatible` naming the build that wrote most
+   of the log, but the fork's `versions` then name a build that could not have written
+   format 2. Which?
+3. **The cut before decoding** (30.3, step 2): decode only the prefix, so a source whose
+   later turns no longer decode can still be forked before them. Is a fork of a log
+   that a resume would refuse as `Incompatible` acceptable, given the copied prefix
+   replays?
+4. **A fork point the source never wrote** (30.3, step 5): a source that crashed after
+   turn `turn - 1`'s last outcome, before turn `turn`'s intent, can be forked before
+   turn `turn`. later.md section 3 says "a turn `t` that the source never asked for" is
+   refused. This reads "asked for" as "the machine asks for it on replay". Agree?
+5. **The model check.** `fork` refuses with `ModelChanged` when the agent's model is not
+   the source's, since the fork could not be resumed by this agent. Or should `fork`
+   not need the model at all, and leave the check to the fork's first resume?
+6. **A format 2 `RunStarted` without `fork`.** serde reads a missing `Option` field as
+   `None`. Accept that, or refuse it, since format 2 always writes the key?
+7. **The kill matrices on the fork** (30.8): crashes at each append, drops and suspends
+   after each poll, single cuts only. Enough, or also two cuts and the random schedules?
+8. **The fixtures from `993d13c`** (30.7), with the generator kept in the repo and not
+   compiled. Acceptable until the tag exists?
