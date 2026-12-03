@@ -435,3 +435,127 @@ fn seeded_random_schedules() {
         }
     }
 }
+
+/// The kill tests on a fork (row D-15, design note, section 30): a run forked from an
+/// unbroken source before one of its turns, then cut and resumed. It must end as the
+/// unbroken run does, sending only the requests of the turns from the fork point on
+/// and running only their tools, under keys that carry the fork's start id.
+struct Forks {
+    shape: Shape,
+    flaky: bool,
+    restart_limit: u32,
+    turns: u32,
+    unary: References,
+    streamed: References,
+}
+
+impl Forks {
+    fn new(shape: Shape, flaky: bool, restart_limit: u32, turns: u32) -> Self {
+        Self {
+            shape,
+            flaky,
+            restart_limit,
+            turns,
+            unary: References::of(shape, flaky, Mode::Unary, restart_limit),
+            streamed: References::of(shape, flaky, Mode::Streamed, restart_limit),
+        }
+    }
+
+    /// Section 8's run, forked before turn 1 or 2.
+    fn section8(restart_limit: u32) -> Self {
+        Self::new(Shape::Section8, false, restart_limit, 2)
+    }
+
+    /// The flaky three-turn run, forked before turn 1, 2 or 3.
+    fn three_turns(restart_limit: u32) -> Self {
+        Self::new(Shape::ThreeTurns, true, restart_limit, 3)
+    }
+
+    fn world(&self, mode: Mode, turn: u32) -> World {
+        World::forked(self.shape, self.flaky, self.restart_limit, mode, turn).0
+    }
+
+    /// The appends and polls of the fork's unbroken take.
+    fn unbroken(&self, mode: Mode, turn: u32) -> (u64, usize) {
+        let world = self.world(mode, turn);
+        let before = world.storage.appends();
+        let take = world.process().take(mode, Entry::Auto, Cut::None);
+        assert!(matches!(take.ended, Some(Ok(_))), "{take:#?}");
+        (world.storage.appends() - before, take.polls)
+    }
+
+    /// Runs `schedule` on a new fork before `turn` and checks it.
+    fn check(&self, turn: u32, schedule: &Schedule) -> Verdict {
+        let world = self.world(schedule.first, turn);
+        let ran = world.run(schedule);
+        let references = match ran.takes.last().unwrap().mode {
+            Mode::Unary => &self.unary,
+            Mode::Streamed => &self.streamed,
+        };
+        match world.check(&ran, references, false) {
+            Ok(verdict) => verdict,
+            Err(error) => panic!(
+                "{error}\nfork before turn {turn}, schedule {schedule:?}\nkinds {:?}\ntakes {:#?}",
+                world.events().iter().map(Event::kind).collect::<Vec<_>>(),
+                ran.takes
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_fork_crashed_at_any_append() {
+    for forks in [Forks::section8(5), Forks::three_turns(5)] {
+        for mode in MODES {
+            let mut told = 0;
+            for turn in 1..=forks.turns {
+                let (appends, _) = forks.unbroken(mode, turn);
+                for n in 1..=appends {
+                    for fault in FAULTS {
+                        let schedule = Schedule::new(mode).cut([Cut::Fault(n, fault)]);
+                        told += usize::from(forks.check(turn, &schedule).told);
+                    }
+                }
+            }
+            // A fork before `append_to_note`'s turn has it cut off at some append.
+            assert!(told > 0, "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_fork_dropped_at_any_poll() {
+    for forks in [Forks::section8(5), Forks::three_turns(5)] {
+        for mode in MODES {
+            for turn in 1..=forks.turns {
+                let (_, polls) = forks.unbroken(mode, turn);
+                for n in 1..=polls {
+                    forks.check(turn, &Schedule::new(mode).cut([Cut::Drop(n)]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fork_suspended_at_any_poll_changes_nothing() {
+    // A limit of 1: the fork's first resume, after its `RunSuspended`, and a resume
+    // after a suspend are not restarts, or the run would end with `RestartLimit`.
+    for forks in [Forks::section8(1), Forks::three_turns(1)] {
+        for mode in MODES {
+            for turn in 1..=forks.turns {
+                let (_, polls) = forks.unbroken(mode, turn);
+                let mut suspended = 0;
+                for n in 0..=polls {
+                    let schedule = Schedule::new(mode).cut([Cut::Suspend(n)]);
+                    let verdict = forks.check(turn, &schedule);
+                    assert!(!verdict.told && !verdict.restart_limit, "{schedule:?}");
+                    assert_eq!(verdict.counted, 0, "{schedule:?}");
+                    suspended += usize::from(verdict.suspends > 1);
+                }
+                // The fork's own `RunSuspended`, and one more from a cut.
+                assert!(suspended > 0, "{mode:?} before turn {turn}");
+            }
+        }
+    }
+}

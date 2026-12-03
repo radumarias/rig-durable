@@ -106,6 +106,8 @@ impl<S: Storage> Take<'_, S> {
                     }
                 },
             };
+            // A dry replay stops before a call it would run or close.
+            self.not_dry()?;
             match open {
                 None => {
                     // Suspended before a new intent: nothing more runs.

@@ -59,6 +59,9 @@ use super::{
 /// The answer of a model told that `append_to_note` may not have taken effect.
 pub const NOT_CONFIRMED: &str = "I could not confirm that the link was added to Trip plan.";
 
+/// The run a [`World::forked`] forks.
+pub const SOURCE: &str = "source";
+
 /// The text of the answer to a call that was cut off (design note, section 7).
 const MAY_OR_MAY_NOT: &str = "may or may not have taken effect";
 
@@ -872,6 +875,8 @@ pub struct World {
     pub journal: Journal,
     /// The clock of a world made by [`World::ticking`].
     pub ticks: Option<TickClock>,
+    /// For a world made by [`World::forked`]: the turn its run was forked before.
+    pub fork_at: Option<u32>,
     /// The processes made so far.
     processes: AtomicUsize,
 }
@@ -921,6 +926,7 @@ impl World {
             options,
             journal,
             ticks: None,
+            fork_at: None,
             processes: AtomicUsize::new(0),
         }
     }
@@ -941,6 +947,33 @@ impl World {
         }
         world.ticks = Some(clock);
         world
+    }
+
+    /// A world whose run is a fork (design note, section 30): the run [`SOURCE`] is
+    /// driven unbroken in `mode` by one process and forked before `turn` into the
+    /// world's run. The model, the tools and the journal then start afresh, so that the
+    /// oracle sees only what the fork does.
+    pub fn forked(
+        shape: Shape,
+        flaky: bool,
+        restart_limit: u32,
+        mode: Mode,
+        turn: u32,
+    ) -> (Self, rig_durable::Forked) {
+        let mut world = Self::new(shape, flaky, restart_limit);
+        let fork = world.id.clone();
+        world.id = RunId::new(SOURCE).unwrap();
+        let ran = world.run(&Schedule::new(mode));
+        assert!(ran.result.is_ok(), "the source failed: {:?}", ran.result);
+        let forked =
+            futures::executor::block_on(world.process().agent.fork(&world.id, turn, fork.clone()))
+                .unwrap();
+        world.id = fork;
+        world.journal = Journal::default();
+        world.probe = Probe::yielding().witnessed(Arc::new(world.journal.clone()));
+        world.responder = Responder::new(shape, flaky);
+        world.fork_at = Some(turn);
+        (world, forked)
     }
 
     /// Moves a ticking world's time on by one.
@@ -1107,8 +1140,17 @@ impl World {
             appends <= 1,
             format!("`append_to_note` ran {appends} times"),
         )?;
+        // A fork runs only the calls at and after its fork point.
+        let from_turn = self.fork_at.unwrap_or(1);
+        let appends_due = reference.events.iter().any(|event| {
+            matches!(event, Event::ToolCallStarted(started)
+                if started.name == "append_to_note" && started.turn >= from_turn)
+        });
         if !told && !restart_limit {
-            ensure(appends == 1, "`append_to_note` did not run".into())?;
+            ensure(
+                appends == usize::from(appends_due),
+                format!("`append_to_note` ran {appends} times"),
+            )?;
         }
         let start = match events.first() {
             Some(Event::RunStarted(started)) => started.start.clone(),
@@ -1184,8 +1226,11 @@ impl World {
                 } else {
                     dedup(&sent)
                 };
+                // A fork sends the requests of the turns from its fork point on.
+                let expected = dedup(&reference.requests);
+                let expected = &expected[expected.len().min(from_turn as usize - 1)..];
                 ensure(
-                    sent == dedup(&reference.requests),
+                    sent == expected,
                     "the requests differ from the unbroken run's".into(),
                 )?;
             }
@@ -1509,9 +1554,11 @@ pub fn normalize(events: &[Event], strip_failed: bool, outcomes: bool) -> Vec<Va
             other => panic!("an event kind the oracle does not know: {}", other.kind()),
         }
         let mut value = json(&event);
-        // Each run draws its own start id; the oracle checks the keys against it.
+        // Each run draws its own start id; the oracle checks the keys against it. A
+        // fork's origin is checked by the fork tests.
         if let Event::RunStarted(_) = &event {
             value["start"] = Value::Null;
+            value["fork"] = Value::Null;
         }
         if !outcomes {
             match &event {

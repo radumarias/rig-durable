@@ -64,6 +64,11 @@ default, so a call to an MCP tool that a crash cut off is never sent again; pass
 fencing token in its `_meta`, under `rig-durable/idempotency-key` and
 `rig-durable/fencing-token`. `rig-rmcp` needs a Tokio runtime.
 
+`DurableAgent::fork(from, turn, to)` makes a new run from the steps of another before a
+turn, for "answer again": the fork goes on from there without running the tools of the
+earlier turns again. Effects of the dropped turns are not undone; `fork` returns their
+tool calls, so fork after the last effect you want kept.
+
 A `RunError` keeps the cause of a storage failure as its `source()`, not in its message:
 print the chain, with `anyhow`'s `{:#}` or by walking `source()`.
 

@@ -20,7 +20,10 @@ use crate::storage::{NewEvent, StoredEvent};
 
 /// The format this build writes, stored on every event. It changes whenever one of this
 /// crate's event structs changes in any way.
-pub const LOG_FORMAT: u16 = 1;
+///
+/// Format 2 added [`RunStarted::fork`]; a format 1 `RunStarted` is read with
+/// `fork: None`. Every other event is the same in both formats.
+pub const LOG_FORMAT: u16 = 2;
 
 /// The exact `rig-agent` version this build pins, recorded in [`Versions`].
 pub const RIG_AGENT_VERSION: &str = "0.47.2";
@@ -47,6 +50,24 @@ pub mod kind {
     pub const TOOL_CALL_INTERRUPTED: &str = "tool_call_interrupted";
     /// [`Event::RunFinished`](crate::Event::RunFinished).
     pub const RUN_FINISHED: &str = "run_finished";
+
+    /// The constant of a stored kind, or `None` for a kind this build does not know.
+    pub(crate) fn of(kind: &str) -> Option<&'static str> {
+        [
+            RUN_STARTED,
+            RUN_RESUMED,
+            RUN_SUSPENDED,
+            MODEL_CALL_STARTED,
+            MODEL_CALL_FINISHED,
+            MODEL_CALL_INTERRUPTED,
+            TOOL_CALL_STARTED,
+            TOOL_CALL_FINISHED,
+            TOOL_CALL_INTERRUPTED,
+            RUN_FINISHED,
+        ]
+        .into_iter()
+        .find(|known| *known == kind)
+    }
 }
 
 /// One entry of a run's log.
@@ -110,6 +131,77 @@ pub struct RunStarted {
     ///
     /// [`IdempotencyKey`]: crate::IdempotencyKey
     pub start: String,
+    /// Where a run made by [`DurableAgent::fork`](crate::DurableAgent::fork) came from;
+    /// `None` for any other run. For people and tools that read logs: no decision
+    /// reads it. Written in every `RunStarted` of format 2, as `null` when `None`, and
+    /// required there; a format 1 `RunStarted` is read with `None`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub fork: Option<ForkOrigin>,
+}
+
+/// Where a forked run came from: the run it was copied from, that run's start id, and
+/// the turn it was forked before (design note, section 30).
+///
+/// A fork's `RunStarted` is written when the fork is made, and its copied events keep
+/// the times they were first written at, so the `at_ms` of a fork's log are not in
+/// order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ForkOrigin {
+    /// The run the fork was copied from.
+    pub run: crate::RunId,
+    /// That run's start id, from its `RunStarted`.
+    pub start: String,
+    /// The fork holds that run's steps before this turn.
+    pub turn: u32,
+}
+
+impl ForkOrigin {
+    /// The origin of a fork of `run`, started as `start`, before `turn`.
+    pub fn new(run: crate::RunId, start: impl Into<String>, turn: u32) -> Self {
+        Self {
+            run,
+            start: start.into(),
+            turn,
+        }
+    }
+}
+
+/// Format 1's `RunStarted`, which has no `fork`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunStartedV1 {
+    prompt: Message,
+    history: Vec<Message>,
+    spec: RunSpec,
+    options: RunOptions,
+    model: ModelRef,
+    versions: Versions,
+    start: String,
+}
+
+/// The format 1 events whose structs differ from the current ones.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum EventV1 {
+    RunStarted(RunStartedV1),
+}
+
+impl From<RunStartedV1> for RunStarted {
+    /// The upcast from format 1: not a fork.
+    fn from(v1: RunStartedV1) -> Self {
+        Self {
+            prompt: v1.prompt,
+            history: v1.history,
+            spec: v1.spec,
+            options: v1.options,
+            model: v1.model,
+            versions: v1.versions,
+            start: v1.start,
+            fork: None,
+        }
+    }
 }
 
 /// The versions that wrote a run.
@@ -582,13 +674,19 @@ impl StoredEvent {
     /// one of a newer format is refused with [`DecodeError::TooNew`].
     pub fn decode(&self) -> Result<Event, DecodeError> {
         check_format(self)?;
-        // Only format 1 exists. An older format is decoded with its own structs and
-        // upcast here, one version at a time.
-        let event: Event =
-            serde_json::from_str(&self.body).map_err(|source| DecodeError::Json {
-                seq: self.seq,
-                source,
-            })?;
+        let json = |source| DecodeError::Json {
+            seq: self.seq,
+            source,
+        };
+        // An older format is decoded with its own structs and upcast here, one version
+        // at a time. Format 1 differs from format 2 only in `RunStarted`.
+        let event: Event = if self.format == 1 && self.kind == kind::RUN_STARTED {
+            match serde_json::from_str(&self.body).map_err(json)? {
+                EventV1::RunStarted(v1) => Event::RunStarted(v1.into()),
+            }
+        } else {
+            serde_json::from_str(&self.body).map_err(json)?
+        };
         if event.kind() != self.kind {
             return Err(DecodeError::KindMismatch {
                 seq: self.seq,

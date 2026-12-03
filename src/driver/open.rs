@@ -71,6 +71,11 @@ pub(crate) fn classify(raw: &[StoredEvent], input: Option<&RunInput>) -> Result<
     }
 }
 
+/// The divergence of a log whose first event is not `RunStarted`.
+pub(crate) fn grammar_first(seq: Seq, event: &Event) -> RunError {
+    divergence(seq, "log grammar: run_started first", event)
+}
+
 /// Every event's format is one this build reads: a newer one is `LogTooNew`, format 0
 /// a decode error. Nothing is decoded.
 pub(crate) fn check_formats(raw: &[StoredEvent]) -> Result<(), RunError> {
@@ -97,7 +102,7 @@ fn json(event: &StoredEvent) -> Result<Value, RunError> {
 
 /// The versions in a `RunStarted`, read alone, so that they are known when the rest of
 /// it does not decode.
-fn versions(first: &StoredEvent) -> Option<Versions> {
+pub(crate) fn versions(first: &StoredEvent) -> Option<Versions> {
     if first.kind != kind::RUN_STARTED {
         return None;
     }
@@ -257,6 +262,7 @@ mod tests {
             model: "default".into(),
             versions: Versions::current(),
             start: "0123456789abcdef0123456789abcdef".into(),
+            fork: None,
         })
     }
 
