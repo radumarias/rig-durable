@@ -12,7 +12,7 @@ mod common;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use common::world::*;
-use rig_durable::{AppendFault, Event, RunError};
+use rig_durable::{AppendFault, Event, Progress, RunError};
 
 const FAULTS: [AppendFault; 2] = [AppendFault::BeforeCommit, AppendFault::AfterCommit];
 const MODES: [Mode; 2] = [Mode::Unary, Mode::Streamed];
@@ -684,6 +684,19 @@ fn a_parking_long_call_dropped_at_any_poll() {
                     .any(|take| matches!(take.ended, Some(Err(RunError::Parked { .. })))),
                 "no take parked: {n}"
             );
+            // A streamed take that parks shows its last poll before it ends.
+            for take in &ran.takes {
+                if take.mode == Mode::Streamed
+                    && matches!(take.ended, Some(Err(RunError::Parked { .. })))
+                {
+                    let polled = take
+                        .progress
+                        .iter()
+                        .rposition(|item| matches!(item, Progress::Polled { .. }));
+                    let committed = take.progress.len().checked_sub(1);
+                    assert!(polled.is_some() && polled < committed, "{n}: {take:#?}");
+                }
+            }
         }
     }
 }

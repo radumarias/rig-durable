@@ -80,6 +80,11 @@ pub struct DurableOptions {
     /// after a suspend or a park is not counted. Such takes are not restarts, so a run
     /// can wait for its work through any number of them up to this bound, which stops
     /// a poll that crashes the app every time. Not recorded: it is the host's policy.
+    ///
+    /// It applies only while such takes have been counted: a run with no submitted
+    /// call pending is never ended by it, even at `0`. A takeover by another worker
+    /// counts like a crash, so a host with many workers that hand runs over often
+    /// should set it above the takeovers it expects during one long call.
     pub pending_restart_limit: u32,
     /// The time and timers.
     pub clock: Arc<dyn Clock>,
@@ -820,7 +825,7 @@ impl<S: Storage> DurableAgent<S> {
                 FailureKind::RestartLimit,
                 format!("the run was resumed {restarts} times in a row without progress"),
             ))
-        } else if pending >= self.options.pending_restart_limit {
+        } else if pending > 0 && pending >= self.options.pending_restart_limit {
             Some(failure(
                 FailureKind::RestartLimit,
                 format!(

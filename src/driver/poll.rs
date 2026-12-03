@@ -143,16 +143,17 @@ impl<S: Storage> Take<'_, S> {
             index,
             handle: submitted.handle.clone(),
         };
-        let Some(poller) = self.pollers.get(name).cloned() else {
-            let why = format!("no poller is registered for `{name}`");
-            return self.commit(finished(cannot_follow(name, &why))).await;
-        };
-        // A failed result is the tool's answer: its work is not waited for.
+        // A failed result is the tool's answer: its work is not waited for, and is
+        // cancelled when a poller is registered for it.
         if result.is_error() {
             self.commit(finished(result)).await?;
             self.give_up(&given_up).await;
             return Ok(());
         }
+        let Some(poller) = self.pollers.get(name).cloned() else {
+            let why = format!("no poller is registered for `{name}`");
+            return self.commit(finished(cannot_follow(name, &why))).await;
+        };
         let event = ToolCallSubmitted {
             turn,
             index,

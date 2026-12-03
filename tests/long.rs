@@ -819,6 +819,44 @@ fn a_failed_result_with_a_handle_is_recorded_and_cancelled() {
         assert_eq!(world.server.polls(), 0);
         assert_eq!(world.server.cancelled().len(), 2);
         assert_eq!(audit(&world).unwrap().cancels, 2);
+
+        // With no poller: the tool's own failure, not "cannot follow", and no cancel.
+        let world = long_world(
+            5,
+            LongSpec {
+                publish: Publish::Failed,
+                poller: false,
+                ..quick()
+            },
+        );
+        assert!(world.run(&Schedule::new(mode)).result.is_ok());
+        let own = world
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::ToolCallFinished(_))
+                    && text(event).contains("refused")
+                    && !text(event).contains("cannot wait")
+            })
+            .count();
+        assert_eq!(own, 2);
+        assert!(world.server.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn a_pending_restart_limit_of_zero_ends_no_run_without_a_handle() {
+    for mode in MODES {
+        // A crash before any submit, then a resume at `pending_restart_limit: 0`.
+        let world = long_world(5, quick());
+        let take =
+            world
+                .process()
+                .take(mode, Entry::Auto, Cut::Fault(2, AppendFault::BeforeCommit));
+        assert!(take.ended.is_some_and(|ended| ended.is_err()));
+        let process = world.process_with(|options| options.pending_restart_limit = 0);
+        let take = process.take(mode, Entry::Auto, Cut::None);
+        assert_eq!(take.ended.unwrap().unwrap().output(), ANSWER);
     }
 }
 

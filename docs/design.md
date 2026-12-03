@@ -623,7 +623,9 @@ at once and counts only as a restart, not against `model_retry`.
 
 A take that stops with a divergence or as `Incompatible` has written its `RunResumed`,
 so it counts: a host that keeps retrying such a run ends it with `RestartLimit` after
-`restart_limit` tries. A take refused as `LogTooNew` or `ModelChanged` writes nothing and
+`restart_limit` tries. One exception: while a submitted call is pending (section 31.8),
+such a take is not a restart, and it is `DurableOptions::pending_restart_limit` that
+ends the run. A take refused as `LogTooNew` or `ModelChanged` writes nothing and
 does not count, so a host that opens before its on-device model is registered does not
 use up the run's restarts.
 
@@ -2843,7 +2845,7 @@ through the handler table with its key and token, so a layer's refusal is answer
 | `Submitted`, a poller registered for the name | `ToolCallSubmitted` | the poll loop (31.4); the returned result is ignored |
 | `Submitted`, no poller | `ToolCallFinished { Returned(failed) }`: "`name` started its work, but no poller is registered for `name`, so the run cannot wait for it. It may still take effect. Check before trying again." | the model sees it; the work cannot be read or cancelled |
 | a value under the key that does not decode | `ToolCallFinished { Returned(failed) }`, the same wording: "its handle does not decode" | as above |
-| `Submitted` with a failed result, or the tool's `Err` | `ToolCallFinished { Returned(failed) }`, the tool's own result | then `cancel`, after that commit: the work is not waited for |
+| `Submitted` with a failed result, or the tool's `Err` | `ToolCallFinished { Returned(failed) }`, the tool's own result, checked before the poller | then `cancel`, after that commit, when a poller is registered: the work is not waited for |
 | `Submitted` whose event cannot be recorded (the handle does not round-trip) | `ToolCallFinished { Returned(failed) }`, the same wording: "its handle cannot be recorded", in place of it | then `cancel` with the handle in memory, after that commit |
 
 These keep the run going, as any failed tool result does: a long tool that is
@@ -2983,8 +2985,11 @@ from the stored kinds: the `RunResumed` events since the last `tool_call_submitt
 while only `RunResumed` and `RunSuspended` follow it, not counting one that directly
 follows `RunSuspended`. At `DurableOptions::pending_restart_limit` (not recorded,
 default 100) the take ends the run as `RestartLimit` through 31.5's row: the close and
-`RunFinished` in one append, then `cancel`. A parked or suspended wait is never
-counted, so a week of parking is free.
+`RunFinished` in one append, then `cancel`. The limit applies only when the pending
+count is above 0, so a run with no handle open is never ended by it, even at `0`. A
+parked or suspended wait is never counted, so a week of parking is free. A takeover
+counts like a crash; the field's docs tell a host with many workers to set it above the
+takeovers it expects during one long call.
 
 The restart limit itself can close a submitted call only with `restart_limit: 0`,
 which ends a run at any take; it is still handled, by 31.5.
@@ -3041,6 +3046,12 @@ Unit tests: the grammar (each rule of 31.7), both counts, `close_open` and
 `close_open_intent` past a handle and not past a plain suspend, and decoding
 `tool_call_submitted` in formats 1, 2 and 3.
 
+`finish` closing a submitted call on a run error while polling is tested in parts, not
+as a whole. The only ways in are a `Done` result that cannot be recorded and a context
+that refuses the key, and neither can be built from outside. Its parts are tested
+apart: `close_open_intent` past a handle (`src/driver/log/tests.rs`), and `give_up`
+after a committed close (the deadline test).
+
 ### 31.12 Docs
 
 The docs of `Submitted`, `LongPoll`, `Polled`, `with_long_poll`, `park_after_ms`,
@@ -3087,4 +3098,10 @@ The advisor's answers, taken as the decisions:
 | A stream that ends with `Parked` | `a_parked_run_resumed_early_parks_again` checks `Progress::Polled`, then `RunSuspended` committed, then the end |
 | `DroppedCall.submitted` | Not now, as advised: `DroppedCall` is `non_exhaustive` |
 | Answers Q1 to Q9 | Taken as the decisions (31.13) |
+| Review 2: `pending_restart_limit: 0` ended every run at its first resume | The limit applies only when the pending count is above 0, and the field's docs say so. Test: `a_pending_restart_limit_of_zero_ends_no_run_without_a_handle` |
+| Review 2: a failed result with a handle and no poller read "cannot follow" | The failed result is checked before the poller: the tool's own failure is recorded, and `cancel` runs only when a poller exists. Tested in `a_failed_result_with_a_handle_is_recorded_and_cancelled` |
+| Review 2: section 6 on `Divergence` | Section 6 names the exception: while a call is pending, the pending limit ends the run |
+| Review 2: a streamed take that parks | `a_parking_long_call_dropped_at_any_poll` asserts that `Progress::Polled` comes before the end of each streamed take that parks |
+| Review 2: takeovers count toward the pending limit | Said in the field's docs, with advice for hosts with many workers |
+| Review 2: the `finish`-on-error path | 31.11 says it is tested in parts, not as a whole |
 
