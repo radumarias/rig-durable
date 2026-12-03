@@ -25,7 +25,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo clippy --all-targets --all-features --target wasm32-unknown-unknown -- -D warnings
+      # The `sqlite` feature is native only, so wasm32 lists its features instead of
+      # using `--all-features`.
+      - run: cargo clippy --all-targets --features conformance --target wasm32-unknown-unknown -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -43,7 +45,8 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --target wasm32-unknown-unknown
-      - run: cargo build --target wasm32-unknown-unknown --all-features
+      # Not `--all-features`: `sqlite` is native only.
+      - run: cargo build --target wasm32-unknown-unknown --features conformance
 
   msrv:
     runs-on: ubuntu-latest

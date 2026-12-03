@@ -8,7 +8,8 @@
 //! [`IdempotencyKey`]), the [`Event`]s of a run's log with their encoding and
 //! [`LOG_FORMAT`], the [`Storage`] trait, and [`MemoryStorage`]. With the `conformance`
 //! feature, the `conformance` module holds the suite that every [`Storage`] backend must
-//! pass. The driver arrives in later releases. The design is in `docs/design.md` in the
+//! pass. With the `sqlite` feature, on native targets, [`SqliteStorage`] keeps the log in
+//! a SQLite file. The driver arrives in later releases. The design is in `docs/design.md` in the
 //! repository.
 
 #![forbid(unsafe_code)]
@@ -18,7 +19,15 @@ pub mod conformance;
 mod event;
 mod id;
 mod memory;
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+mod sqlite;
 mod storage;
+
+#[cfg(all(feature = "sqlite", target_arch = "wasm32"))]
+compile_error!(
+    "the `sqlite` feature is the native backend and does not build for wasm32; \
+     do not use `--all-features` there, list the features instead"
+);
 
 pub use event::{
     DecodeError, Event, FailureKind, LOG_FORMAT, ModelCallFinished, ModelCallInterrupted,
@@ -28,4 +37,6 @@ pub use event::{
 };
 pub use id::{IdempotencyKey, RunId, RunIdError, Seq};
 pub use memory::{AppendFault, InjectedFault, MemoryStorage};
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+pub use sqlite::SqliteStorage;
 pub use storage::{Acquired, Fence, Lease, NewEvent, Storage, StorageError, StoredEvent};
