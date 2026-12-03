@@ -842,8 +842,8 @@ fn sqlite_runs_are_send() {
 }
 
 /// A retried `start` by another worker resumes the run with the start id committed in its
-/// `RunStarted`, not one of its own, so a call run again keeps its key; another input is
-/// still refused.
+/// `RunStarted`, not one of its own, so a call run again keeps its key, under the next
+/// take's fencing token; another input is still refused.
 #[test]
 fn a_retried_start_keeps_the_committed_start_id() {
     block_on(async {
@@ -899,6 +899,21 @@ fn a_retried_start_keeps_the_committed_start_id() {
                 format!("r1/{start}/1/0"),
                 format!("r1/{start}/1/1"),
             ]
+        );
+        // The token: the run, its start, and the epoch of the take that ran the call.
+        // The call run again keeps its key under a higher epoch.
+        let tokens: Vec<(String, u64)> = probe
+            .seen()
+            .iter()
+            .map(|seen| {
+                let token = seen.token.as_ref().expect("a call without a token");
+                assert_eq!(token.run, r1());
+                (token.start.clone(), token.epoch)
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            [(start.clone(), 1), (start.clone(), 2), (start.clone(), 2)]
         );
     });
 }

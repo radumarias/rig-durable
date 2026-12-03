@@ -2188,9 +2188,9 @@ appends and runs nothing. With the in-memory storage setting the expiry half a T
   but "check before trying again" cannot see an original that has not happened yet.
   Only the effect itself can be fenced: the take's run and epoch in the tool context,
   which the outside system checks, as a fencing token. That is
-  [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25), for D-11's
-  review of the public surface; the docs of `IdempotencyKey` and `ToolReplay::Unsafe`
-  state the edge. No test reaches it: the kill tests' model never calls a tool again
+  [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25), decided by
+  D-11: `FencingToken` (section 27); the docs of `IdempotencyKey` and
+  `ToolReplay::Unsafe` state the edge. No test reaches it: the kill tests' model never calls a tool again
   after "interrupted".
 - A takeover counts as a restart, so workers that keep taking a run from each other
   with no outcome between end it at `restart_limit`.
@@ -2262,3 +2262,15 @@ design:
   finds the run keeps its keys. The crate is unreleased, so log format 1 changed in
   place: `start` is required. `IdempotencyKey` is `#[non_exhaustive]`, with
   `IdempotencyKey::new` for tests of tools.
+- **The fencing token (issue #25, finding 32).** Every tool call finds a
+  `FencingToken { run, start, epoch }` in its context beside its key, with the epoch of
+  the take that committed its intent; it is never recorded. It closes 26.6's first
+  edge for a tool whose outside system keeps, per `(run, start)`, the highest epoch it
+  has seen and refuses a lower one, atomically with the effect. Epochs increase within
+  one run start (26.2, E1); nothing is promised across `delete`. It needs `start`: keyed
+  by the run id alone, a system that saw a high epoch from one log would refuse every
+  effect of another log's run with the same id. The token's docs state its limits: a
+  storage restored from a backup rolls epochs back, and `abandon` of a run whose worker
+  is frozen sends nothing newer, so a late effect then is not refused. The two-worker
+  audit checks every effect's token: the epoch of its intent's take, and below the
+  holder's for a late effect.

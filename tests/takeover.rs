@@ -787,6 +787,7 @@ fn a_worker_frozen_after_a_safe_intent_repeats_it_only_under_its_key() {
                 Did::Ran {
                     tool: "search_notes",
                     key,
+                    ..
                 } => key.as_ref().map(ToString::to_string),
                 _ => None,
             })

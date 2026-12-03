@@ -150,8 +150,8 @@ impl fmt::Display for Seq {
 /// at the same time: a worker frozen while it ran one can wake after another worker ran
 /// the next. A call the model makes again after it was told that the first "may or may
 /// not have taken effect" is a new call, with a new key, and may also meet a late first
-/// call from a frozen worker (design note, section 26; fencing the effect itself is
-/// [issue #25](https://github.com/radumarias/rig-durable/issues/25)).
+/// call from a frozen worker (design note, section 26). The call's [`FencingToken`] lets
+/// the outside system refuse that late call.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct IdempotencyKey {
@@ -181,6 +181,69 @@ impl IdempotencyKey {
 
 impl rig_core::tool::ContextValue for IdempotencyKey {
     const KEY: &'static str = "rig_durable.idempotency_key";
+}
+
+/// The take of a run's lease that runs a tool call: the run, its start id and the take's
+/// epoch. Given to every tool call beside its [`IdempotencyKey`], under
+/// [`KEY`](rig_core::tool::ContextValue::KEY), `rig_durable.fencing_token`. It is never
+/// recorded.
+///
+/// **What it promises.** Within one run start, every take of the run's lease has a
+/// higher epoch than every earlier take, also across a release and a reclaim by the same
+/// owner. Nothing is promised across a `delete`: a run id started again has a new
+/// `start`. The key is the same on every attempt of a call; the token is the same for
+/// every call of one take, and higher in a later take.
+///
+/// **What a tool does with it.** A worker frozen between a call's intent and its effect
+/// can start the effect late, after a newer take told the model that the call "may or
+/// may not have taken effect"; if the model checks, finds nothing and calls the tool
+/// again, both calls can take effect (design note, section 26.6). To make the late
+/// effect refusable, a tool passes the token to the outside system with every request,
+/// reads included. The system keeps, for each `(run, start)`, the highest epoch it has
+/// seen, and refuses an effect whose epoch is lower; it compares and stores the epoch
+/// atomically with the effect. Once any request of the newer take has reached it, the
+/// model's check after an "interrupted" answer for example, no late effect of an older
+/// take is accepted there. A check that goes to another system does not protect this
+/// one. Compare the epochs of one `(run, start)` only.
+///
+/// Its limits:
+///
+/// - If the run's storage is restored from an older backup, epochs go back, and the
+///   system refuses the run's legitimate effects until the epoch passes its high-water
+///   mark. A wiped storage gives the run a new `start`, which is harmless.
+/// - [`abandon`](crate::DurableAgent::abandon) of a run whose worker is frozen runs no
+///   tool, so nothing newer reaches the system, and a late effect of the frozen worker
+///   is not refused.
+/// - A tool that cannot reach such a system gains nothing from the token and may ignore
+///   it.
+///
+/// **Stable**, as the key is: the context key and the JSON form do not change; fields
+/// are only ever added, and unknown fields are ignored when the token is read.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FencingToken {
+    /// The run of the call.
+    pub run: RunId,
+    /// The run's start id, as in its [`IdempotencyKey`].
+    pub start: String,
+    /// The epoch of the take: higher than that of every earlier take of this run start.
+    pub epoch: u64,
+}
+
+impl FencingToken {
+    /// The token of the take at `epoch` of the run `run` started as `start`. For tests of
+    /// tools: the driver gives every call its token.
+    pub fn new(run: RunId, start: impl Into<String>, epoch: u64) -> Self {
+        Self {
+            run,
+            start: start.into(),
+            epoch,
+        }
+    }
+}
+
+impl rig_core::tool::ContextValue for FencingToken {
+    const KEY: &'static str = "rig_durable.fencing_token";
 }
 
 impl fmt::Display for IdempotencyKey {
@@ -250,6 +313,26 @@ mod tests {
 
         let mut context = rig_core::tool::ToolContext::default();
         context.insert(key.clone()).unwrap();
+        assert_eq!(context.get::<IdempotencyKey>().unwrap(), Some(key));
+    }
+
+    #[test]
+    fn fencing_token_round_trips_beside_the_key() {
+        let start = "0123456789abcdef0123456789abcdef";
+        let token = FencingToken::new(RunId::new("r1").unwrap(), start, 3);
+        let json = serde_json::to_string(&token).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"run":"r1","start":"{start}","epoch":3}}"#)
+        );
+        let later = format!(r#"{{"run":"r1","start":"{start}","epoch":3,"x":1}}"#);
+        assert_eq!(serde_json::from_str::<FencingToken>(&later).unwrap(), token);
+
+        let key = IdempotencyKey::new(RunId::new("r1").unwrap(), start, 1, 0);
+        let mut context = rig_core::tool::ToolContext::default();
+        context.insert(key.clone()).unwrap();
+        context.insert(token.clone()).unwrap();
+        assert_eq!(context.get::<FencingToken>().unwrap(), Some(token));
         assert_eq!(context.get::<IdempotencyKey>().unwrap(), Some(key));
     }
 }

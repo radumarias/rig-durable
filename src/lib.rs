@@ -156,7 +156,7 @@ pub use event::{
     RunOptions, RunResumed, RunStarted, RunSummary, RunSuspended, StreamedAnswer, ToolCallFinished,
     ToolCallInterrupted, ToolCallStarted, ToolOutcome, ToolReplay, Versions, kind,
 };
-pub use id::{IdempotencyKey, RunId, RunIdError, Seq};
+pub use id::{FencingToken, IdempotencyKey, RunId, RunIdError, Seq};
 pub use memory::{AppendFault, InjectedFault, MemoryStorage};
 #[cfg(all(feature = "browser", target_arch = "wasm32", target_os = "unknown"))]
 pub use opfs::OpfsStorage;

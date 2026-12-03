@@ -48,7 +48,7 @@ use rig_durable::{
     InjectedFault, Lease, MemoryStorage, NewEvent, Progress, RunError, RunId, RunInput, RunOptions,
     Seq, Storage, StorageError, StoredEvent,
 };
-use rig_durable::{IdempotencyKey, RetryPolicy};
+use rig_durable::{FencingToken, IdempotencyKey, RetryPolicy};
 use serde_json::{Value, json};
 
 use super::{
@@ -309,10 +309,11 @@ pub enum Did {
         events: Vec<Event>,
         answer: Answered,
     },
-    /// A tool's effect, with its key.
+    /// A tool's effect, with its key and its fencing token.
     Ran {
         tool: &'static str,
         key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
     },
 }
 
@@ -344,8 +345,14 @@ impl Journal {
 }
 
 impl Witness for Journal {
-    fn ran(&self, process: Option<usize>, tool: &'static str, key: Option<IdempotencyKey>) {
-        self.push(process, Did::Ran { tool, key });
+    fn ran(
+        &self,
+        process: Option<usize>,
+        tool: &'static str,
+        key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
+    ) {
+        self.push(process, Did::Ran { tool, key, token });
     }
 }
 
