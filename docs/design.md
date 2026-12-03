@@ -2298,7 +2298,7 @@ Row D-13: "`mcp` feature, native only: MCP tools through `rig-rmcp`, recorded an
 replayed like any other tool call". Done when: "A run that calls an MCP tool resumes
 after a kill without calling it twice".
 
-### 28.1 The crate
+### 29.1 The crate
 
 Rig 0.47 has no MCP feature in `rig-core` or `rig-agent`; MCP lives in the separate
 crate `rig-rmcp`, which rig-agent's docs name as "the native-only `rig-rmcp` crate". Its
@@ -2311,7 +2311,7 @@ handler must be `Send + Sync`, which Rig's Wasm tool registry is not), so `mcp` 
 compile error there too, as `sqlite` is. It needs a Tokio runtime at call time; the
 crate itself still does not.
 
-### 28.2 Recorded and replayed like any tool
+### 29.2 Recorded and replayed like any tool
 
 `rig-rmcp` turns each MCP tool into a `DynamicTool`: registered on the agent directly,
 or kept in step with the server's list by `McpClientHandler` through the agent's
@@ -2321,7 +2321,7 @@ the request is sent, result committed before the model sees it, the attempt's
 `IdempotencyKey` and `FencingToken` in its context. The driver needs no MCP case. A
 call cut off by a crash is closed by its replay class.
 
-### 28.3 The replay class of an MCP tool: `Unsafe` unless the host trusts the server
+### 29.3 The replay class of an MCP tool: `Unsafe` unless the host trusts the server
 
 `rig-rmcp` copies the server's `readOnlyHint`, `destructiveHint`, `idempotentHint` and
 `openWorldHint` into the tool's Rig annotations. Section 7 makes a tool annotated
@@ -2370,7 +2370,7 @@ Clearing the hints was chosen over the alternatives:
 - Distrusting all hints: a local tool's annotations are the host's own code, and
   section 7 trusts them.
 
-### 28.4 The key reaches the server
+### 29.4 The key reaches the server
 
 An MCP tool cannot read its `ToolContext`: the server can only see the request. So with
 the `mcp` feature the driver also puts the call's key and token in the context's
@@ -2383,7 +2383,7 @@ applies last. Both names have a prefix, as MCP asks of `_meta` keys that are not
 own, and are stable, like the context keys. A server that deduplicates by the key makes
 its tool safe to send again, and may then be trusted.
 
-### 28.5 Tests
+### 29.5 Tests
 
 `tests/mcp.rs` runs section 8's two calls against an MCP server in the same process,
 served by `rmcp` over in-memory duplex pipes on a Tokio runtime. `search_notes` says it
