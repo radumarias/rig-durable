@@ -244,11 +244,7 @@ impl<S: Storage> Take<'_, S> {
             if self.watch.suspending() {
                 return Err(Stop::Suspend(None));
             }
-            let polled = match self
-                .watch
-                .run(poller.poll(&handle, &context), false)
-                .await
-            {
+            let polled = match self.watch.run(poller.poll(&handle, &context), false).await {
                 Waited::Done(polled) => polled,
                 Waited::Suspended => return Err(Stop::Suspend(None)),
             };

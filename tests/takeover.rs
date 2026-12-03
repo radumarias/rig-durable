@@ -26,6 +26,7 @@ struct Script {
     shape: Shape,
     flaky: bool,
     restart_limit: u32,
+    long: Option<LongSpec>,
     unary: References,
     streamed: References,
 }
@@ -36,8 +37,22 @@ impl Script {
             shape,
             flaky,
             restart_limit,
+            long: None,
             unary: References::with(shape, flaky, Mode::Unary, restart_limit, true),
             streamed: References::with(shape, flaky, Mode::Streamed, restart_limit, true),
+        }
+    }
+
+    /// Section 8's two calls, made long (design note, section 31).
+    fn long(spec: LongSpec) -> Self {
+        let of = |mode| References::long(Shape::Section8, false, mode, 5, true, spec);
+        Self {
+            shape: Shape::Section8,
+            flaky: false,
+            restart_limit: 5,
+            long: Some(spec),
+            unary: of(Mode::Unary),
+            streamed: of(Mode::Streamed),
         }
     }
 
@@ -64,7 +79,9 @@ impl Script {
     }
 
     fn world(&self, slow: bool) -> World {
-        World::ticking(self.shape, self.flaky, self.restart_limit, slow)
+        let mut world = World::ticking(self.shape, self.flaky, self.restart_limit, slow);
+        world.long = self.long;
+        world
     }
 
     /// The polls of an unbroken take in `mode`, on a ticking world: one a round.
@@ -883,4 +900,111 @@ fn random_duels() {
         late.len()
     );
     coverage.assert_complete();
+}
+
+/// The polls of process `p` so far.
+fn polls_of(world: &World, p: usize) -> usize {
+    world
+        .journal
+        .records()
+        .iter()
+        .filter(|record| record.process == Some(p) && matches!(record.did, Did::Polled { .. }))
+        .count()
+}
+
+/// The processes that ran `tool`, in order.
+fn runs_of(world: &World, tool: &str) -> Vec<Option<usize>> {
+    world
+        .journal
+        .records()
+        .iter()
+        .filter(|record| matches!(record.did, Did::Ran { tool: name, .. } if name == tool))
+        .map(|record| record.process)
+        .collect()
+}
+
+/// The processes that cancelled work, in order.
+fn cancels(world: &World) -> Vec<Option<usize>> {
+    world
+        .journal
+        .records()
+        .iter()
+        .filter(|record| matches!(record.did, Did::Cancelled { .. }))
+        .map(|record| record.process)
+        .collect()
+}
+
+/// Row D-16 (design note, section 31.10): A frozen in a poll, or in the wait between
+/// two polls, of its first call; B takes over once the lease lapsed and polls the same
+/// handle to the answer; A thawed stops with `LeaseLost`. The tool ran once, by A, and
+/// nobody cancels.
+#[test]
+fn a_worker_frozen_while_polling_is_taken_over() {
+    let script = Script::long(LongSpec::new(20, 3));
+    for mode in MODES {
+        for frozen_after in 1..=3 {
+            // A few more of A's own polls: in a poll, or in a wait.
+            for extra in 0..4 {
+                let world = script.world(false);
+                let (a, b) = (world.process(), world.process());
+                let mut duel = Duel::new(
+                    &world,
+                    vec![
+                        Side::new(&a, Act::Take(mode, Entry::Auto)),
+                        Side::new(&b, Act::Take(mode, Entry::Auto)),
+                    ],
+                );
+                duel.run_while(&[true, false], |_| polls_of(&world, a.index) < frozen_after);
+                for _ in 0..extra {
+                    duel.round(&[true, false]);
+                }
+                duel.run_while(&[false, true], |duel| !duel.sides[1].done());
+                duel.finish();
+                let what = format!("{mode:?}, A frozen after poll {frozen_after} and {extra}");
+                assert!(duel.ends_of(0).all(Ended::lease_lost), "{what}");
+                let (verdict, audit) = checked(&mut duel, &script, &[], &what);
+                let verdict = verdict.unwrap_or_else(|| panic!("{what}: no answer"));
+                assert!(!verdict.told, "{what}");
+                assert_eq!(runs_of(&world, "search_notes"), [Some(a.index)], "{what}");
+                assert_eq!(runs_of(&world, "append_to_note"), [Some(b.index)], "{what}");
+                assert!(polls_of(&world, b.index) > 0, "{what}");
+                assert!(audit.polls > 0 && audit.takeovers > 0, "{what}");
+                assert!(cancels(&world).is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// A frozen in a wait past its call's deadline and thawed after B took over: B gives
+/// the call up and cancels it; A's close is fenced and A cancels nothing.
+#[test]
+fn a_worker_frozen_past_the_deadline_does_not_cancel() {
+    let spec = LongSpec {
+        deadline_after_ms: 100,
+        ..LongSpec::new(u32::MAX, 3)
+    };
+    let script = Script::long(spec);
+    for mode in MODES {
+        let world = script.world(false);
+        let (a, b) = (world.process(), world.process());
+        let mut duel = Duel::new(
+            &world,
+            vec![
+                Side::new(&a, Act::Take(mode, Entry::Auto)),
+                Side::new(&b, Act::Take(mode, Entry::Auto)),
+            ],
+        );
+        duel.run_while(&[true, false], |_| polls_of(&world, a.index) < 1);
+        duel.run_while(&[false, true], |duel| !duel.sides[1].done());
+        duel.finish();
+        assert!(duel.ends_of(0).all(Ended::lease_lost), "{mode:?}");
+        grammar(&world.stored(), &world.events()).unwrap();
+        let audit = audit(&world).unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+        assert_eq!(audit.cancels, 2);
+        assert_eq!(cancels(&world), [Some(b.index), Some(b.index)], "{mode:?}");
+        let Some(Event::RunFinished(finished)) = world.events().last().cloned() else {
+            panic!("{mode:?}: not finished");
+        };
+        assert!(finished.outcome.is_ok());
+    }
 }

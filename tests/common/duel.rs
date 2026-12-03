@@ -319,6 +319,10 @@ pub struct Audit {
     /// Each lease write, `acquire` taking it or `renew` extending it: the process and
     /// the `now` it passed.
     pub lease_writes: Vec<(usize, u64)>,
+    /// Polls of long tools' work.
+    pub polls: usize,
+    /// Cancels of long tools' work.
+    pub cancels: usize,
 }
 
 /// The lease row as the journal tells it.
@@ -362,6 +366,8 @@ pub fn audit(world: &World) -> Result<Audit, String> {
     let mut stopped: Vec<Fence> = Vec::new();
     let mut keys: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut unsafe_keys: BTreeSet<String> = BTreeSet::new();
+    // The calls each take closed, by its epoch, turn and index.
+    let mut closed: BTreeSet<(u64, u32, u32)> = BTreeSet::new();
     for (i, record) in world.journal.records().iter().enumerate() {
         let at = |what: &str| format!("journal {i}: {what}: {record:?}");
         let process = record.process;
@@ -481,6 +487,17 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     Answered::Accepted => {
                         ensure(holds, at("an append of a fence that lost the row"))?;
                         for event in events {
+                            match event {
+                                Event::ToolCallFinished(e) => {
+                                    closed.insert((fence.epoch, e.turn, e.index));
+                                }
+                                Event::ToolCallInterrupted(e) => {
+                                    closed.insert((fence.epoch, e.turn, e.index));
+                                }
+                                _ => {}
+                            }
+                        }
+                        for event in events {
                             if let Event::ToolCallStarted(started) = event {
                                 intents.push(Intent {
                                     process: process.unwrap(),
@@ -512,15 +529,22 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     (&token.run, &token.start) == (&key.run, &key.start),
                     at("a token of another run than its key"),
                 )?;
+                // A take dropped before its tool ran leaves its intent unused: the
+                // intent of a later take of the same process is matched by its epoch.
+                let mine = |intent: &Intent| {
+                    !intent.used
+                        && intent.process == process
+                        && (intent.turn, intent.index) == (key.turn, key.index)
+                        && intent.name == *tool
+                };
+                ensure(
+                    intents.iter().any(mine),
+                    at("a tool ran with no intent of its own process"),
+                )?;
                 let intent = intents
                     .iter_mut()
-                    .find(|intent| {
-                        !intent.used
-                            && intent.process == process
-                            && (intent.turn, intent.index) == (key.turn, key.index)
-                            && intent.name == *tool
-                    })
-                    .ok_or_else(|| at("a tool ran with no intent of its own process"))?;
+                    .find(|intent| mine(intent) && intent.fence.epoch == token.epoch)
+                    .ok_or_else(|| at("a token whose epoch is not its intent's take"))?;
                 intent.used = true;
                 ensure(
                     !stopped.contains(&intent.fence),
@@ -555,6 +579,28 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     }
                 }
                 keys.entry(key.to_string()).or_default().insert(process);
+            }
+            Did::Polled { key, token, .. } => {
+                let token = token.as_ref().ok_or_else(|| at("a poll with no token"))?;
+                ensure(key.is_some(), at("a poll with no key"))?;
+                ensure(
+                    !stopped.iter().any(|fence| fence.epoch == token.epoch),
+                    at("a poll of a take that learned it lost the lease"),
+                )?;
+                audit.polls += 1;
+            }
+            Did::Cancelled { key, token, .. } => {
+                let key = key.as_ref().ok_or_else(|| at("a cancel with no key"))?;
+                let token = token.as_ref().ok_or_else(|| at("a cancel with no token"))?;
+                ensure(
+                    !stopped.iter().any(|fence| fence.epoch == token.epoch),
+                    at("a cancel by a take that learned it lost the lease"),
+                )?;
+                ensure(
+                    closed.contains(&(token.epoch, key.turn, key.index)),
+                    at("a cancel before its take committed the call's close"),
+                )?;
+                audit.cancels += 1;
             }
         }
     }

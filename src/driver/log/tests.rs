@@ -492,7 +492,11 @@ fn a_submitted_call_is_closed_past_its_handle() {
     let waited = [&log[..4], &[submitted(1), suspended(), resumed()]].concat();
     let mut replayed = Log::replay(numbered(waited.clone())).unwrap();
     assert!(replayed.enter_model(1).unwrap());
-    assert!(replayed.enter_tool(1, 0, "add", "{\"x\":1,\"y\":2}").unwrap());
+    assert!(
+        replayed
+            .enter_tool(1, 0, "add", "{\"x\":1,\"y\":2}")
+            .unwrap()
+    );
     let attempts = replayed.tool_attempts(1, 0);
     assert!(attempts[0].submitted.is_some() && attempts[0].end.is_none());
     let Some((Event::ToolCallInterrupted(closed), Some(given_up))) = replayed.close_open_intent()
@@ -510,7 +514,11 @@ fn a_submitted_call_is_closed_past_its_handle() {
     ] {
         let mut replayed = Log::replay(numbered(events)).unwrap();
         assert!(replayed.enter_model(1).unwrap());
-        assert!(replayed.enter_tool(1, 0, "add", "{\"x\":1,\"y\":2}").unwrap());
+        assert!(
+            replayed
+                .enter_tool(1, 0, "add", "{\"x\":1,\"y\":2}")
+                .unwrap()
+        );
         assert!(replayed.close_open_intent().is_none());
     }
 }

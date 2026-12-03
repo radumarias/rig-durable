@@ -357,7 +357,11 @@ impl<S: Storage> DurableAgent<S> {
     /// note, section 31). A second poller for one name replaces the first. A name that
     /// no tool has is not refused, since tools can be registered later.
     #[must_use]
-    pub fn with_long_poll(mut self, name: impl Into<String>, poller: impl LongPoll + 'static) -> Self {
+    pub fn with_long_poll(
+        mut self,
+        name: impl Into<String>,
+        poller: impl LongPoll + 'static,
+    ) -> Self {
         self.pollers.insert(name.into(), Arc::new(poller));
         self
     }

@@ -22,6 +22,7 @@ struct Script {
     shape: Shape,
     flaky: bool,
     restart_limit: u32,
+    long: Option<LongSpec>,
     unary: References,
     streamed: References,
 }
@@ -32,8 +33,22 @@ impl Script {
             shape,
             flaky,
             restart_limit,
+            long: None,
             unary: References::of(shape, flaky, Mode::Unary, restart_limit),
             streamed: References::of(shape, flaky, Mode::Streamed, restart_limit),
+        }
+    }
+
+    /// The same model, with long tools (design note, section 31).
+    fn long(shape: Shape, flaky: bool, restart_limit: u32, spec: LongSpec) -> Self {
+        let of = |mode| References::long(shape, flaky, mode, restart_limit, false, spec);
+        Self {
+            shape,
+            flaky,
+            restart_limit,
+            long: Some(spec),
+            unary: of(Mode::Unary),
+            streamed: of(Mode::Streamed),
         }
     }
 
@@ -64,7 +79,8 @@ impl Script {
 
     /// [`check`](Self::check), with the takes.
     fn run(&self, schedule: &Schedule, faults: &[(u64, AppendFault)]) -> (Verdict, Ran) {
-        let world = World::new(self.shape, self.flaky, self.restart_limit);
+        let mut world = World::new(self.shape, self.flaky, self.restart_limit);
+        world.long = self.long;
         for &(n, fault) in faults {
             world.storage.fail_append(n, fault);
         }
@@ -75,7 +91,15 @@ impl Script {
             Mode::Streamed => &self.streamed,
         };
         let mixed = ran.takes.iter().any(|take| take.mode != last);
-        match world.check(&ran, references, mixed) {
+        let checked = world.check(&ran, references, mixed).and_then(|verdict| {
+            // A long world: the audit's checks of polls and cancels, and one submit of
+            // `append_to_note`.
+            if self.long.is_some() {
+                common::duel::audit(&world)?;
+            }
+            Ok(verdict)
+        });
+        match checked {
             Ok(verdict) => (verdict, ran),
             Err(error) => panic!(
                 "{error}\nschedule {schedule:?}, faults {faults:?}\nkinds {:?}\ntakes {:#?}",
@@ -556,6 +580,110 @@ fn a_fork_suspended_at_any_poll_changes_nothing() {
                 // The fork's own `RunSuspended`, and one more from a cut.
                 assert!(suspended > 0, "{mode:?} before turn {turn}");
             }
+        }
+    }
+}
+
+/// The kill tests on long tool calls (row D-16, design note, section 31): both tools
+/// submit their work and are polled, twice `Pending` with a short wait, then `Done`.
+/// The cuts fall after a tool returned and before its handle commits, after the handle,
+/// during a poll, in a wait, and between `Done` and its commit.
+fn long_scripts(restart_limit: u32) -> [Script; 2] {
+    let spec = LongSpec::new(2, 10);
+    [
+        Script::long(Shape::Section8, false, restart_limit, spec),
+        Script::long(Shape::ThreeTurns, true, restart_limit, spec),
+    ]
+}
+
+#[test]
+fn a_long_call_crashed_at_any_append() {
+    for script in long_scripts(5) {
+        for mode in MODES {
+            let tally = faults_once(&script, &Schedule::new(mode));
+            assert!(
+                tally.told > 0 && tally.told < tally.runs,
+                "{mode:?}: {tally:?}"
+            );
+            assert_eq!(tally.restart_limit, 0, "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_call_dropped_at_any_poll() {
+    for script in long_scripts(5) {
+        for mode in MODES {
+            for same_value in [false, true] {
+                let schedule = Schedule {
+                    same_value,
+                    ..Schedule::new(mode)
+                };
+                let mut tally = Tally::default();
+                for n in 1..=script.first(&schedule).polls {
+                    tally.add(script.check(&schedule.clone().cut([Cut::Drop(n)]), &[]));
+                }
+                assert!(tally.told > 0, "{tally:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_call_suspended_at_any_poll_changes_nothing() {
+    // A limit of 1: a counted resume would end the run with `RestartLimit`.
+    for script in long_scripts(1) {
+        for mode in MODES {
+            let schedule = Schedule::new(mode);
+            let mut suspended = 0;
+            for n in 0..=script.first(&schedule).polls {
+                let schedule = schedule.clone().cut([Cut::Suspend(n)]);
+                let verdict = script.check(&schedule, &[]);
+                assert!(!verdict.told && !verdict.restart_limit, "{schedule:?}");
+                assert_eq!(verdict.counted, 0, "{schedule:?}");
+                assert_eq!((verdict.appends, verdict.searches), (1, 1), "{schedule:?}");
+                suspended += usize::from(verdict.suspends > 0);
+            }
+            assert!(suspended > 0);
+        }
+    }
+}
+
+#[test]
+fn a_long_call_crashed_while_suspending() {
+    for script in long_scripts(5) {
+        for mode in MODES {
+            let schedule = Schedule::new(mode);
+            for n in 1..=script.first(&schedule).polls {
+                for fault in FAULTS {
+                    script.check(
+                        &schedule.clone().cut([Cut::SuspendThenFault(n, fault)]),
+                        &[],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_parking_long_call_dropped_at_any_poll() {
+    // Each wait is longer than `park_after_ms`: every take that reaches a poll parks,
+    // and the schedule takes again until the run ends.
+    let spec = LongSpec::new(2, 120_000);
+    let script = Script::long(Shape::Section8, false, 5, spec);
+    for mode in MODES {
+        let schedule = Schedule::new(mode);
+        let polls = script.first(&schedule).polls;
+        for n in 1..=polls {
+            let (verdict, ran) = script.run(&schedule.clone().cut([Cut::Drop(n)]), &[]);
+            assert!(!verdict.restart_limit, "{n}");
+            assert!(
+                ran.takes
+                    .iter()
+                    .any(|take| matches!(take.ended, Some(Err(RunError::Parked { .. })))),
+                "no take parked: {n}"
+            );
         }
     }
 }

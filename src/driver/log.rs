@@ -550,9 +550,9 @@ impl<'a> Grammar<'a> {
             Event::RunStarted(_) => Err("run_started only first".into()),
             Event::RunFinished(_) => Err("no run_finished in an open run".into()),
             Event::RunResumed(_) => Ok(()),
-            Event::RunSuspended(_) if self.open() && !self.pending() => Err(
-                "run_suspended only while no call is open, or a submitted one".into(),
-            ),
+            Event::RunSuspended(_) if self.open() && !self.pending() => {
+                Err("run_suspended only while no call is open, or a submitted one".into())
+            }
             Event::RunSuspended(_) => Ok(()),
             Event::ModelCallStarted(e) => {
                 if self.open() {

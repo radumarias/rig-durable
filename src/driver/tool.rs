@@ -293,7 +293,14 @@ impl<S: Storage> Take<'_, S> {
                 Ok(None) => answer.result,
                 Ok(Some(submitted)) => {
                     return self
-                        .submitted(turn, index, attempt, &tool_name, answer.result, Ok(submitted))
+                        .submitted(
+                            turn,
+                            index,
+                            attempt,
+                            &tool_name,
+                            answer.result,
+                            Ok(submitted),
+                        )
                         .await;
                 }
                 Err(error) => {

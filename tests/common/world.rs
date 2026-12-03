@@ -40,7 +40,7 @@ use rig_core::ProviderResponseError;
 use rig_core::completion::{CompletionRequest, Message};
 use rig_core::driver::{Exchange, Model, Opening, Transport};
 use rig_core::message::UserContent;
-use rig_core::tool::ToolContext;
+use rig_core::tool::{Tool, ToolContext, ToolOutput, ToolResult};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_core::wire::Mode as WireMode;
 use rig_durable::{
@@ -48,7 +48,7 @@ use rig_durable::{
     InjectedFault, Lease, MemoryStorage, NewEvent, Progress, RunError, RunId, RunInput, RunOptions,
     Seq, Storage, StorageError, StoredEvent,
 };
-use rig_durable::{FencingToken, IdempotencyKey, RetryPolicy};
+use rig_durable::{FencingToken, IdempotencyKey, LongPoll, Polled, RetryPolicy, Submitted};
 use serde_json::{Value, json};
 
 use super::{
@@ -216,6 +216,15 @@ pub struct KillClock {
     now: Arc<AtomicU64>,
 }
 
+impl KillClock {
+    /// A clock that reads `ms` until slept on.
+    pub fn at(ms: u64) -> Self {
+        Self {
+            now: Arc::new(AtomicU64::new(ms)),
+        }
+    }
+}
+
 impl Clock for KillClock {
     fn now_ms(&self) -> u64 {
         self.now.load(Ordering::SeqCst)
@@ -328,6 +337,20 @@ pub enum Did {
         key: Option<IdempotencyKey>,
         token: Option<FencingToken>,
     },
+    /// A poll of a long tool's work, with the poll's key and token, and whether it
+    /// found the work done.
+    Polled {
+        tool: &'static str,
+        key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
+        done: bool,
+    },
+    /// A `cancel` of a long tool's work, with its key and token.
+    Cancelled {
+        tool: &'static str,
+        key: Option<IdempotencyKey>,
+        token: Option<FencingToken>,
+    },
 }
 
 /// One entry of the journal: what was done, by which process.
@@ -366,6 +389,221 @@ impl Witness for Journal {
         token: Option<FencingToken>,
     ) {
         self.push(process, Did::Ran { tool, key, token });
+    }
+}
+
+/// How a long world's tools submit their work, and how its poller answers (design
+/// note, section 31).
+#[derive(Clone, Copy, Debug)]
+pub struct LongSpec {
+    /// The polls of a handle answered `Pending` before its work is done.
+    pub pending: u32,
+    /// The wait a `Pending` asks for.
+    pub retry_after_ms: u64,
+    /// A submit's deadline, after the time of the submit.
+    pub deadline_after_ms: u64,
+    /// Whether the processes register the poller.
+    pub poller: bool,
+    /// What the tools publish.
+    pub publish: Publish,
+}
+
+/// What a long world's tools publish beside their result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publish {
+    /// A [`Submitted`] handle, with a result that is not failed.
+    Submitted,
+    /// A [`Submitted`] handle, and the tool fails.
+    Failed,
+    /// A value under [`Submitted`]'s key that does not decode as one.
+    Undecodable,
+}
+
+/// A value under [`Submitted`]'s key that is not one.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NotSubmitted(String);
+
+impl rig_core::tool::ContextValue for NotSubmitted {
+    const KEY: &'static str = <Submitted as rig_core::tool::ContextValue>::KEY;
+}
+
+impl LongSpec {
+    /// Work done at the poll after `pending` pending ones, which ask for `retry_after_ms`;
+    /// a deadline far away; the poller registered.
+    pub fn new(pending: u32, retry_after_ms: u64) -> Self {
+        Self {
+            pending,
+            retry_after_ms,
+            deadline_after_ms: 1 << 50,
+            poller: true,
+            publish: Publish::Submitted,
+        }
+    }
+}
+
+/// The server long tools submit their work to: one work per handle, the handle being
+/// the call's idempotency key, so a second submit under one key finds the same work.
+/// Clones share it.
+#[derive(Clone, Default)]
+pub struct Server(Arc<Mutex<ServerState>>);
+
+#[derive(Default)]
+struct ServerState {
+    polls: BTreeMap<String, u32>,
+    cancelled: Vec<String>,
+}
+
+impl Server {
+    /// The polls of every handle so far.
+    pub fn polls(&self) -> u32 {
+        self.0.lock().unwrap().polls.values().sum()
+    }
+
+    /// The handles cancelled so far, in order.
+    pub fn cancelled(&self) -> Vec<String> {
+        self.0.lock().unwrap().cancelled.clone()
+    }
+
+    fn poll(&self, handle: &str) -> u32 {
+        let mut state = self.0.lock().unwrap();
+        let polls = state.polls.entry(handle.to_owned()).or_default();
+        *polls += 1;
+        *polls
+    }
+}
+
+/// A world's tool `T` made long: it takes its effect as `T` does, then publishes a
+/// [`Submitted`] handle, its idempotency key, with a deadline on the world's clock.
+#[derive(Clone)]
+pub struct LongTool<T> {
+    /// The tool.
+    pub inner: T,
+    /// The world's clock.
+    pub clock: Arc<dyn Clock>,
+    /// How the world's long tools behave.
+    pub spec: LongSpec,
+}
+
+impl<T: Tool<Error = rig_core::tool::ToolExecutionError>> Tool for LongTool<T> {
+    const NAME: &'static str = T::NAME;
+    type Args = T::Args;
+    type Output = String;
+    type Error = T::Error;
+
+    fn description(&self) -> String {
+        self.inner.description()
+    }
+
+    fn parameters(&self) -> Value {
+        self.inner.parameters()
+    }
+
+    fn annotations(&self) -> rig_core::completion::ToolAnnotations {
+        self.inner.annotations()
+    }
+
+    async fn call(&self, context: &mut ToolContext, args: T::Args) -> Result<String, T::Error> {
+        self.inner.call(context, args).await?;
+        let key = context.get::<IdempotencyKey>().unwrap().unwrap();
+        let deadline = self
+            .clock
+            .now_ms()
+            .saturating_add(self.spec.deadline_after_ms);
+        let handle = json!(key.to_string());
+        match self.spec.publish {
+            Publish::Submitted => {
+                context
+                    .insert_result(Submitted::new(handle, deadline))
+                    .unwrap();
+                Ok("submitted".into())
+            }
+            Publish::Failed => {
+                context
+                    .insert_result(Submitted::new(handle, deadline))
+                    .unwrap();
+                Err(rig_core::tool::ToolExecutionError::provider(
+                    "the work was started and then refused",
+                ))
+            }
+            Publish::Undecodable => {
+                context.insert_result(NotSubmitted("no".into())).unwrap();
+                Ok("submitted".into())
+            }
+        }
+    }
+}
+
+/// The poller of a long world's tool `tool`, over the world's server.
+pub struct WorldPoller {
+    tool: &'static str,
+    server: Server,
+    journal: Journal,
+    spec: LongSpec,
+}
+
+/// What a poll or a cancel's context says: its process, key and token.
+fn seen_in(context: &ToolContext) -> (Option<usize>, Option<IdempotencyKey>, Option<FencingToken>) {
+    (
+        context.get::<Worker>().unwrap().map(|worker| worker.0),
+        context.get::<IdempotencyKey>().unwrap(),
+        context.get::<FencingToken>().unwrap(),
+    )
+}
+
+/// The result a long world's work ends with.
+pub fn done_result(tool: &str) -> ToolResult {
+    ToolResult::success(ToolOutput::text(format!("{tool} is done")))
+}
+
+impl LongPoll for WorldPoller {
+    fn poll<'a>(
+        &'a self,
+        handle: &'a Value,
+        context: &'a ToolContext,
+    ) -> WasmBoxedFuture<'a, Polled> {
+        Box::pin(async move {
+            YieldNow::default().await;
+            let polls = self.server.poll(handle.as_str().unwrap());
+            let done = polls > self.spec.pending;
+            let (process, key, token) = seen_in(context);
+            self.journal.push(
+                process,
+                Did::Polled {
+                    tool: self.tool,
+                    key,
+                    token,
+                    done,
+                },
+            );
+            if done {
+                Polled::Done(done_result(self.tool))
+            } else {
+                Polled::Pending {
+                    retry_after_ms: self.spec.retry_after_ms,
+                    status: Some(format!("poll {polls}")),
+                }
+            }
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        handle: &'a Value,
+        context: &'a ToolContext,
+    ) -> WasmBoxedFuture<'a, ()> {
+        Box::pin(async move {
+            let (process, key, token) = seen_in(context);
+            self.journal.push(
+                process,
+                Did::Cancelled {
+                    tool: self.tool,
+                    key,
+                    token,
+                },
+            );
+            let handle = handle.as_str().unwrap_or_default().to_owned();
+            self.server.0.lock().unwrap().cancelled.push(handle);
+        })
     }
 }
 
@@ -877,6 +1115,10 @@ pub struct World {
     pub ticks: Option<TickClock>,
     /// For a world made by [`World::forked`]: the turn its run was forked before.
     pub fork_at: Option<u32>,
+    /// For a long world: how its tools submit and its poller answers.
+    pub long: Option<LongSpec>,
+    /// The server a long world's tools submit to.
+    pub server: Server,
     /// The processes made so far.
     processes: AtomicUsize,
 }
@@ -927,6 +1169,8 @@ impl World {
             journal,
             ticks: None,
             fork_at: None,
+            long: None,
+            server: Server::default(),
             processes: AtomicUsize::new(0),
         }
     }
@@ -960,7 +1204,20 @@ impl World {
         mode: Mode,
         turn: u32,
     ) -> (Self, rig_durable::Forked) {
+        Self::forked_with(shape, flaky, restart_limit, mode, turn, None)
+    }
+
+    /// The same, with long tools when `long` is given.
+    pub fn forked_with(
+        shape: Shape,
+        flaky: bool,
+        restart_limit: u32,
+        mode: Mode,
+        turn: u32,
+        long: Option<LongSpec>,
+    ) -> (Self, rig_durable::Forked) {
         let mut world = Self::new(shape, flaky, restart_limit);
+        world.long = long;
         let fork = world.id.clone();
         world.id = RunId::new(SOURCE).unwrap();
         let ran = world.run(&Schedule::new(mode));
@@ -974,6 +1231,13 @@ impl World {
         world.responder = Responder::new(shape, flaky);
         world.fork_at = Some(turn);
         (world, forked)
+    }
+
+    /// The same world with long tools (design note, section 31).
+    #[must_use]
+    pub fn made_long(mut self, spec: LongSpec) -> Self {
+        self.long = Some(spec);
+        self
     }
 
     /// Moves a ticking world's time on by one.
@@ -1002,12 +1266,24 @@ impl World {
         adjust(&mut options);
         let index = self.processes.fetch_add(1, Ordering::SeqCst);
         let model = Model::new(MockScript::default(), self.responder.clone());
-        let agent = AgentBuilder::new(model)
-            .preamble("You keep the user's notes.")
-            .tool(SearchNotes(self.probe.clone()))
-            .tool(AppendToNote(self.probe.clone()))
-            .default_max_turns(4)
-            .build();
+        let builder = AgentBuilder::new(model).preamble("You keep the user's notes.");
+        let builder = match self.long {
+            None => builder
+                .tool(SearchNotes(self.probe.clone()))
+                .tool(AppendToNote(self.probe.clone())),
+            Some(spec) => builder
+                .tool(LongTool {
+                    inner: SearchNotes(self.probe.clone()),
+                    clock: options.clock.clone(),
+                    spec,
+                })
+                .tool(LongTool {
+                    inner: AppendToNote(self.probe.clone()),
+                    clock: options.clock.clone(),
+                    spec,
+                }),
+        };
+        let agent = builder.default_max_turns(4).build();
         let dead = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(Calls::default());
         let node = Node {
@@ -1017,8 +1293,22 @@ impl World {
             process: index,
             journal: self.journal.clone(),
         };
+        let mut agent = DurableAgent::new(agent, node, options).unwrap();
+        if let Some(spec) = self.long.filter(|spec| spec.poller) {
+            for tool in ["search_notes", "append_to_note"] {
+                agent = agent.with_long_poll(
+                    tool,
+                    WorldPoller {
+                        tool,
+                        server: self.server.clone(),
+                        journal: self.journal.clone(),
+                        spec,
+                    },
+                );
+            }
+        }
         Process {
-            agent: DurableAgent::new(agent, node, options).unwrap(),
+            agent,
             index,
             dead,
             calls,
@@ -1053,7 +1343,9 @@ impl World {
                     };
                 }
                 Some(Err(RunError::Storage(_))) if process.dead() => true,
-                None | Some(Err(RunError::Suspended)) => !schedule.same_value,
+                None | Some(Err(RunError::Suspended | RunError::Parked { .. })) => {
+                    !schedule.same_value
+                }
                 Some(Err(error)) => panic!("take {i} failed: {error}\n{takes:#?}\n{take:#?}"),
             };
             takes.push(take);
@@ -1355,9 +1647,34 @@ impl References {
     /// are made on the kill clock: the events, the answer and the requests do not
     /// depend on the clock, only the polls do.
     pub fn with(shape: Shape, flaky: bool, mode: Mode, restart_limit: u32, ticking: bool) -> Self {
-        let world = World::with_run(shape, flaky, run_options(restart_limit, ticking));
+        Self::build(shape, flaky, mode, restart_limit, ticking, None)
+    }
+
+    /// The unbroken runs of a long world (design note, section 31).
+    pub fn long(
+        shape: Shape,
+        flaky: bool,
+        mode: Mode,
+        restart_limit: u32,
+        ticking: bool,
+        spec: LongSpec,
+    ) -> Self {
+        Self::build(shape, flaky, mode, restart_limit, ticking, Some(spec))
+    }
+
+    fn build(
+        shape: Shape,
+        flaky: bool,
+        mode: Mode,
+        restart_limit: u32,
+        ticking: bool,
+        long: Option<LongSpec>,
+    ) -> Self {
+        let mut world = World::with_run(shape, flaky, run_options(restart_limit, ticking));
+        world.long = long;
         let ran = world.run(&Schedule::new(mode));
-        assert_eq!(ran.takes.len(), 1);
+        // A long world that parks takes again until the run ends.
+        assert!(long.is_some() || ran.takes.len() == 1);
         let untold = world.reference(&ran);
         // One event per append, so the append of the intent of `append_to_note` is its
         // seq.
@@ -1375,7 +1692,8 @@ impl References {
 
         // A limit of 1 would end the told run at its restart: it runs with a limit of
         // 2, and its `RunStarted` is given the limit of the runs it is compared with.
-        let cut = World::with_run(shape, flaky, run_options(restart_limit.max(2), ticking));
+        let mut cut = World::with_run(shape, flaky, run_options(restart_limit.max(2), ticking));
+        cut.long = long;
         cut.storage.fail_append(intent, AppendFault::AfterCommit);
         let mut told = cut.reference(&cut.run(&Schedule::new(mode)));
         assert_eq!(told.output, NOT_CONFIRMED);
@@ -1548,6 +1866,13 @@ pub fn normalize(events: &[Event], strip_failed: bool, outcomes: bool) -> Vec<Va
                 let key = (finished.turn, finished.index, finished.attempt);
                 finished.attempt = tool_numbers[&key];
             }
+            Event::ToolCallSubmitted(submitted) => {
+                let key = (submitted.turn, submitted.index, submitted.attempt);
+                submitted.attempt = tool_numbers[&key];
+                // Each submit draws its handle and deadline from its own key and time.
+                submitted.handle = Value::Null;
+                submitted.deadline_ms = 0;
+            }
             Event::ToolCallInterrupted(interrupted) => {
                 let key = (interrupted.turn, interrupted.index, interrupted.attempt);
                 if dropped_tools.contains(&key) {
@@ -1606,6 +1931,8 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
         Tool(u32, u32, u32),
     }
     let mut open = None;
+    // The open tool call has a handle.
+    let mut submitted = false;
     let mut rerun: Option<(u32, u32, u32)> = None;
     let last = events.len() - 1;
     for (i, event) in events.iter().enumerate().skip(1) {
@@ -1620,7 +1947,17 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
         match event {
             Event::RunStarted(_) => return Err(at("a second `RunStarted`")),
             Event::RunResumed(_) => {}
-            Event::RunSuspended(_) => ensure(open.is_none(), at("suspended with a call open"))?,
+            Event::RunSuspended(_) => ensure(
+                open.is_none() || submitted,
+                at("suspended with a call without a handle open"),
+            )?,
+            Event::ToolCallSubmitted(e) => {
+                ensure(
+                    !submitted && open == Some(Open::Tool(e.turn, e.index, e.attempt)),
+                    at("a handle of no open tool call"),
+                )?;
+                submitted = true;
+            }
             Event::ModelCallStarted(started) => {
                 ensure(open.is_none(), at("an intent with a call open"))?;
                 open = Some(Open::Model(started.turn, started.attempt));
@@ -1640,6 +1977,7 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
             Event::ToolCallStarted(started) => {
                 ensure(open.is_none(), at("an intent with a call open"))?;
                 open = Some(Open::Tool(started.turn, started.index, started.attempt));
+                submitted = false;
             }
             Event::ToolCallFinished(finished) => {
                 ensure(
@@ -1647,6 +1985,7 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
                         == Some(Open::Tool(finished.turn, finished.index, finished.attempt)),
                     at("an outcome of no open tool call"),
                 )?;
+                submitted = false;
             }
             Event::ToolCallInterrupted(interrupted) => {
                 ensure(
@@ -1658,6 +1997,11 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
                         )),
                     at("an interruption of no open tool call"),
                 )?;
+                ensure(
+                    !(submitted && interrupted.answer.is_none()),
+                    at("a submitted call run again"),
+                )?;
+                submitted = false;
                 if interrupted.answer.is_none() {
                     rerun = Some((interrupted.turn, interrupted.index, interrupted.attempt + 1));
                 }
@@ -1673,22 +2017,31 @@ pub fn grammar(stored: &[StoredEvent], events: &[Event]) -> Result<(), String> {
 }
 
 /// The restarts the log counts, and the most in a row, as the design note counts them
-/// (section 6): a `RunResumed` not directly after `RunSuspended`, and an outcome or
-/// `RunStarted` ends a row.
+/// (sections 6 and 31): a `RunResumed` not directly after `RunSuspended`, and not while
+/// a submitted call is pending; an outcome, a submit or `RunStarted` ends a row.
 pub fn restarts(events: &[Event]) -> (usize, usize) {
     let (mut counted, mut row, mut most) = (0, 0, 0);
     let mut previous: Option<&Event> = None;
+    let mut pending = false;
     for event in events {
         match event {
             Event::RunStarted(_) | Event::ModelCallFinished(_) | Event::ToolCallFinished(_) => {
-                row = 0
+                row = 0;
+                pending = false;
             }
-            Event::RunResumed(_) if !matches!(previous, Some(Event::RunSuspended(_))) => {
+            Event::ToolCallSubmitted(_) => {
+                row = 0;
+                pending = true;
+            }
+            Event::RunResumed(_)
+                if !pending && !matches!(previous, Some(Event::RunSuspended(_))) =>
+            {
                 counted += 1;
                 row += 1;
                 most = most.max(row);
             }
-            _ => {}
+            Event::RunResumed(_) | Event::RunSuspended(_) => {}
+            _ => pending = false,
         }
         previous = Some(event);
     }
@@ -1709,7 +2062,7 @@ fn progress(take: &Take, events: &[Event]) -> Result<(), String> {
         ensure(done.is_none(), "an item after `Done`".into())?;
         match item {
             Progress::Replayed { .. } => return Err("a second `Replayed`".into()),
-            Progress::Provisional(_) => {}
+            Progress::Provisional(_) | Progress::Polled { .. } => {}
             Progress::Committed { seq, event } => {
                 ensure(
                     seq.get() == next,

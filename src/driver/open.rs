@@ -412,7 +412,12 @@ mod tests {
         assert_eq!(pending_restarts(with(&[RUN_RESUMED, RUN_RESUMED])), 2);
         // A park or a suspend is not counted, a crash after it is.
         assert_eq!(
-            pending_restarts(with(&[RUN_SUSPENDED, RUN_RESUMED, RUN_SUSPENDED, RUN_RESUMED])),
+            pending_restarts(with(&[
+                RUN_SUSPENDED,
+                RUN_RESUMED,
+                RUN_SUSPENDED,
+                RUN_RESUMED
+            ])),
             0
         );
         assert_eq!(
@@ -474,7 +479,14 @@ mod tests {
             attempt: 1,
             answer: None,
         });
-        assert!(close_open(&[stored(1, &started()), stored(2, &tool), stored(3, &suspended)]).is_none());
+        assert!(
+            close_open(&[
+                stored(1, &started()),
+                stored(2, &tool),
+                stored(3, &suspended)
+            ])
+            .is_none()
+        );
         assert!(
             close_open(&[
                 stored(1, &started()),
