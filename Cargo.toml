@@ -1,0 +1,16 @@
+[package]
+name = "rig-durable"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97.1"
+description = "Durable, crash-and-resume runs for Rig agents, backed by an append-only SQLite event log"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/radumarias/rig-durable"
+readme = "README.md"
+keywords = ["rig", "agent", "durable", "llm", "sqlite"]
+categories = ["asynchronous", "database"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
