@@ -1214,3 +1214,40 @@ resolved. Its further points:
 | 8 | Missing from the catalog and missing handler differ | Stated (section 7) |
 | 9 | `delete` of an unknown run; a deleted id started again; `abandon` on a too-new log | Stated: Ok; the run starts anew; `abandon` refuses `LogTooNew` (sections 2.5, 12, 13) |
 | 10 | `ToolCallInterrupted { answer: Some }` does not reset the restart count | Stated as deliberate (section 6) |
+
+## 20. Changes made by D-03
+
+Where the sketches above left a choice open, D-03 took the smallest one:
+
+- **Encoding.** An event's body is the whole tagged `Event` as JSON, `"type"` included;
+  the stored `kind` repeats the tag, and decoding refuses a body whose tag differs from
+  it (`DecodeError::KindMismatch`). The names are in `rig_durable::kind`. Enums of this
+  crate are `snake_case` (`ModelOutcome`, `ToolOutcome`, `ToolReplay`, `FailureKind`);
+  `RunFinished.outcome` uses serde's own `Result` form, `{"Ok": ..}` or `{"Err": ..}`.
+  `deny_unknown_fields` is on every struct of this crate, not only the event structs.
+- **Format checks.** `check_format(&StoredEvent)` refuses format 0
+  (`UnknownFormat`) and any format above `LOG_FORMAT` (`TooNew`) without decoding.
+  `StoredEvent::decode_summary` reads a `RunFinished`'s `summary` without decoding its
+  `outcome`, which is how section 13's "readable after any Rig upgrade" is met.
+- **Identity.** `RunId` is checked (1 to 128 bytes, no `/`) when built and when
+  deserialised, and is ordered, so `open_runs` lists runs in a fixed order. `Seq` is a
+  bare number in JSON.
+- **Defaults.** `RunOptions::default()`: `restart_limit` 5 (owner decision 2),
+  `model_retry` 3 attempts with waits from 1 s doubling up to 30 s (the note gave no
+  numbers; D-05 may change them), no overrides. `Versions::current()` takes the
+  rig-agent version from `RIG_AGENT_VERSION`, which a test checks against the pin in
+  `Cargo.toml`.
+- **Storage details.** A lease has expired when `now_ms >= expires_at_ms`; `release`
+  sets `expires_at_ms` to 0. `append` checks the fence before the seq, so a fenced
+  caller gets `Fenced` and not `Conflict`; an append with no events only checks.
+  `release` by a worker that no longer holds the row does nothing. `Storage` is
+  implemented for `Arc<S>`, so `Arc<dyn Storage>` works. `StoredEvent::from_new` builds
+  the stored form of a `NewEvent`.
+- **Faults.** `MemoryStorage::fail_append(n, AppendFault)` makes append call `n`
+  (counted from 1 over the storage's life, `appends()` gives the count) fail before
+  committing or after it, with `StorageError::Backend(InjectedFault)`. Clones of a
+  `MemoryStorage` share their data, so a kill test keeps a handle while the run's own is
+  dropped. Its calls do their work when first polled, so a future dropped unpolled
+  commits nothing.
+- **Not in D-03.** The `Clock` trait, `RunError` and `DurableOptions` are D-05's
+  (section 2.5).

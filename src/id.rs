@@ -1,0 +1,195 @@
+//! Identity types: [`RunId`], [`Seq`] and [`IdempotencyKey`] (design note, section 3).
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Names one run. Chosen by the caller, so that a retried "start" finds the same run.
+///
+/// 1 to 128 bytes, no `/`. The rule is checked when the id is built and when it is
+/// deserialised.
+///
+/// ```
+/// use rig_durable::RunId;
+///
+/// let id = RunId::new("chat-7/run-2").unwrap_err();
+/// assert_eq!(id, rig_durable::RunIdError::ContainsSlash);
+/// assert_eq!(RunId::new("r1").unwrap().as_str(), "r1");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RunId(String);
+
+/// Why a string is not a [`RunId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RunIdError {
+    /// The id is empty.
+    #[error("a run id cannot be empty")]
+    Empty,
+    /// The id is longer than [`RunId::MAX_LEN`] bytes.
+    #[error("a run id is at most 128 bytes, this one is {0}")]
+    TooLong(usize),
+    /// The id contains `/`, which separates the parts of an [`IdempotencyKey`].
+    #[error("a run id cannot contain '/'")]
+    ContainsSlash,
+}
+
+impl RunId {
+    /// The longest id, in bytes.
+    pub const MAX_LEN: usize = 128;
+
+    /// Checks `id` and wraps it.
+    pub fn new(id: impl Into<String>) -> Result<Self, RunIdError> {
+        let id = id.into();
+        if id.is_empty() {
+            Err(RunIdError::Empty)
+        } else if id.len() > Self::MAX_LEN {
+            Err(RunIdError::TooLong(id.len()))
+        } else if id.contains('/') {
+            Err(RunIdError::ContainsSlash)
+        } else {
+            Ok(Self(id))
+        }
+    }
+
+    /// The id as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for RunId {
+    type Error = RunIdError;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        Self::new(id)
+    }
+}
+
+impl From<RunId> for String {
+    fn from(id: RunId) -> Self {
+        id.0
+    }
+}
+
+impl AsRef<str> for RunId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Position of an event in its run's log: 1, 2, 3, ... with no gaps.
+/// [`Seq::ZERO`] means "before the first event".
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct Seq(u64);
+
+impl Seq {
+    /// Before the first event.
+    pub const ZERO: Seq = Seq(0);
+
+    /// The seq with number `n`.
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    /// The number of this seq.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The seq after this one.
+    ///
+    /// # Panics
+    /// When the number overflows `u64`.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+impl fmt::Display for Seq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Given to every tool call, and the same for every attempt of that call.
+///
+/// Display form: `{run}/{turn}/{index}`. A tool finds it in its
+/// [`ToolContext`](rig_core::tool::ToolContext) under
+/// [`KEY`](rig_core::tool::ContextValue::KEY).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdempotencyKey {
+    /// The run of the call.
+    pub run: RunId,
+    /// `AgentRunStep::CallModel.turn` of the reply that made the call.
+    pub turn: u32,
+    /// Position of the call in the `CallTools` list of one `next_step()`.
+    pub index: u32,
+}
+
+impl rig_core::tool::ContextValue for IdempotencyKey {
+    const KEY: &'static str = "rig_durable.idempotency_key";
+}
+
+impl fmt::Display for IdempotencyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.run, self.turn, self.index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_id_rules() {
+        assert_eq!(RunId::new(""), Err(RunIdError::Empty));
+        assert_eq!(RunId::new("a/b"), Err(RunIdError::ContainsSlash));
+        assert_eq!(RunId::new("x".repeat(129)), Err(RunIdError::TooLong(129)));
+        assert!(RunId::new("x".repeat(128)).is_ok());
+    }
+
+    #[test]
+    fn run_id_is_checked_when_deserialised() {
+        let id: RunId = serde_json::from_str("\"r1\"").unwrap();
+        assert_eq!(id.as_str(), "r1");
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"r1\"");
+        assert!(serde_json::from_str::<RunId>("\"a/b\"").is_err());
+        assert!(serde_json::from_str::<RunId>("\"\"").is_err());
+    }
+
+    #[test]
+    fn seq_is_a_bare_number() {
+        assert_eq!(serde_json::to_string(&Seq::new(7)).unwrap(), "7");
+        assert_eq!(Seq::ZERO.next(), Seq::new(1));
+        assert!(Seq::ZERO < Seq::new(1));
+    }
+
+    #[test]
+    fn idempotency_key_round_trips_and_displays() {
+        let key = IdempotencyKey {
+            run: RunId::new("r1").unwrap(),
+            turn: 1,
+            index: 0,
+        };
+        assert_eq!(key.to_string(), "r1/1/0");
+        let json = serde_json::to_string(&key).unwrap();
+        assert_eq!(json, r#"{"run":"r1","turn":1,"index":0}"#);
+        assert_eq!(serde_json::from_str::<IdempotencyKey>(&json).unwrap(), key);
+
+        let mut context = rig_core::tool::ToolContext::default();
+        context.insert(key.clone()).unwrap();
+        assert_eq!(context.get::<IdempotencyKey>().unwrap(), Some(key));
+    }
+}
