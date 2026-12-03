@@ -1463,7 +1463,7 @@ step it records. Resuming is D-06's and D-07's.
   |---|---|
   | D-05 | `new` with its refusals; `start` and `stream` of a new id; `delete`; `open_runs`; the busy set; lease acquire (waiting out a held lease) and release on every return path; the live model step, unary and streamed, with `model_retry`; the live tool step with the replay class, the idempotency key, the "unavailable" answer and Rig's dispatch-error table; `finish`, which closes an open intent in the transaction of `RunFinished` |
   | D-06 | `resume`, `suspend`, `abandon`; `start` and `stream` of a used id; the format, model and restart checks; the replay branch of the model step; divergence; a real `Progress::Replayed { through }`; the kill tests; and, moved from D-07 by D-06 (section 25), the replay branch of the tool step (the open-intent table of section 7) |
-  | D-07 | Lease renewal beside each step; the kill tests with a second worker, which takes a run over, and the second-worker test |
+  | D-07 | Lease renewal beside the whole take (26.1); the kill tests with a second worker, which takes a run over, and the second-worker test |
 
 - **The public API as built.** `Clock` and `SystemClock` (`rig_core::now_ms` and
   `wasm_compat::sleep`). `DurableOptions`, `Clone`, whose `Default` is no owner, no
@@ -1901,8 +1901,8 @@ repeat runs twice, and a safe one is repeated only under the same idempotency ke
 when a second worker takes a run over; a second worker cannot take a run whose lease is
 being renewed, and takes it over only once the lease has lapsed".
 
-The advisor reviewed the plan before it was built; 26.7 lists its points. The row,
-TASKS.md and issue #7 do not change.
+The advisor reviewed the plan before it was built, and then the diff; 26.7 lists its
+points. The row, TASKS.md and issue #7 do not change.
 
 ### 26.1 Renewal
 
@@ -1918,7 +1918,9 @@ TASKS.md and issue #7 do not change.
   `abandon` and renewal (section 24's R5).
 - **The loop.** Every `max(lease_ttl_ms / 3, 1)` ms on the clock it calls
   `renew(lease, ttl, now)`. `Some(lease)`: it keeps the new lease and sleeps again.
-  `None`: the row holds another owner or epoch, and the loop ends the take with
+  The `now` is read before the call: a renewal that reaches the storage late extends
+  the lease from that earlier time, which only shortens it. `None`: the row holds
+  another owner or epoch, and the loop ends the take with
   `RunError::LeaseLost`; the take's future is dropped where it is (a model call, a tool,
   a backoff, an append), as a crash there would drop it. `Err`: the renewal is tried
   again at the next interval with the same lease, since a renewal writes nothing and
@@ -1949,7 +1951,10 @@ TASKS.md and issue #7 do not change.
 - **The storage contract.** A `renew` may now be polled while an `append` or `load` of
   the same worker is pending. The `Storage` docs say that the calls must not wait on
   each other, for example through a lock held across an `.await`; the in-memory, SQLite
-  and OPFS backends hold none. The trait, the events and the steps do not change.
+  and OPFS backends hold none. Each call must also return, or fail after a timeout: a
+  `renew` that never returns stops the renewal of its take, whose lease then lapses
+  while the take goes on, and its appends are fenced once another worker takes the
+  run. The trait, the events and the steps do not change.
 
 ### 26.2 Fencing and epochs
 
@@ -2129,21 +2134,33 @@ otherwise, unless the test says otherwise.
   each is frozen at random for up to three TTLs at a time; B arrives at a random round;
   in a quarter of the duels B's clock is ahead by up to twice the TTL, and a quarter of
   the worlds are slow. A takeover counts as a restart, so the limit is 10. The test
-  prints the seeds: 185 had a takeover, 10 a late call by a thawed worker.
+  prints the seeds and asserts, as T2's matrix does, that each class was reached: of
+  the 300, 185 have a takeover, 9 a late call by a thawed worker (5 of them to
+  `append_to_note`), 39 a key run by both workers, 171 `LeaseLost` from a renewal and
+  153 from an append, 204 a renewal after expiry, and 44 the model told.
 
 **The checks.** Every duel runs section 25's oracle on the final log and on what both
 workers did, comparing requests in the order first sent, since a thawed worker's late
-send repeats an earlier one. `audit` (`tests/common/duel.rs`) then reads the journal:
+send repeats an earlier one. The oracle needs a take that returned the run's end; every
+test asserts that one did, or that the run ended abandoned. `audit`
+(`tests/common/duel.rs`) then reads the journal:
 
 - every take of the lease is the next epoch (E1), and takes the lease only once it was
   released, or at a `now`, the one its taker passed, at or past its expiry, or by the
-  same owner reclaiming it; every `Held` answer was due;
+  same owner reclaiming it; every `Held` answer was due, and names the holder and its
+  expiry;
+- the expiry the storage answers to a take or a renewal is the caller's `now` plus the
+  TTL, checked against the options, not taken from the answer;
 - an append is accepted only under the fence that holds the row (E2, E3), a fenced
   append comes from a fence that does not, and a renewal succeeds only for the holder
   and never after its release (E4);
 - every tool effect by a process follows an append of that process, accepted, holding
-  the call's intent, and each such intent is run at most once (E5). An effect whose
-  intent's take had lost the lease is a late effect.
+  the call's intent, and each such intent is run at most once (E5); `append_to_note`
+  runs at most once per key. A release drops its take's unused intents, so a process
+  that takes the run again cannot cover an effect with an intent of its earlier take.
+  An effect whose intent's take had lost the lease is a late effect;
+- a take that was told it lost the lease, by a renewal answered `None` or a fenced
+  append, appends nothing and runs nothing afterwards: it stopped.
 
 Each take ended with the run's recorded outcome, `LeaseLost`, or what the test allows;
 each `abandon` with `Ok(())` or `LeaseLost`.
@@ -2155,7 +2172,10 @@ the take ended with the error once the lease expired; no spin with a clock whose
 sleeps are ready at once.
 
 **Mutation check.** With the renewal loop made to never renew, T1, the grace test, T2's
-matrix, T4 and T5 fail.
+matrix, T4 and T5 fail. With the loop made to ignore a renewal's `None`, T2's matrices,
+T2 by `abandon`, T5 and T6 fail on the audit's check that a take told it lost the lease
+appends and runs nothing. With the in-memory storage setting the expiry half a TTL from
+`now`, all twelve tests fail on its check of the expiry.
 
 ### 26.6 Known edges
 
@@ -2165,10 +2185,11 @@ matrix, T4 and T5 fail.
   new call with a new key, and both can take effect. Promise 2 is per call and holds,
   but "check before trying again" cannot see an original that has not happened yet.
   Only the effect itself can be fenced: the take's run and epoch in the tool context,
-  which the outside system checks, as a fencing token. That is left to D-11's review
-  of the public surface; the docs of `IdempotencyKey` and `ToolReplay::Unsafe` state
-  the edge. No test reaches it: the kill tests' model never calls a tool again after
-  "interrupted".
+  which the outside system checks, as a fencing token. That is
+  [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25), for D-11's
+  review of the public surface; the docs of `IdempotencyKey` and `ToolReplay::Unsafe`
+  state the edge. No test reaches it: the kill tests' model never calls a tool again
+  after "interrupted".
 - A takeover counts as a restart, so workers that keep taking a run from each other
   with no outcome between end it at `restart_limit`.
 - A dropped `renew` that lands after the release revives the lease for one TTL (26.1).
@@ -2192,5 +2213,20 @@ changes, both in the tests:
 | 10 | A dropped renewal after the release costs one TTL | Kept (26.1) |
 | 11 | 26.6's edge is right, and no test reaches it | Said (26.6) |
 | Q1 | A failed renewal: try again until the lease expires, then end the take | Done, with unit tests |
-| Q2 | The fence in the tool context: not in D-07 | The edge documented; an issue for D-11 proposed |
+| Q2 | The fence in the tool context: not in D-07 | The edge documented; [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25) opened for D-11 |
 | Q3 | Renewal beside the whole take | Agreed; a unit test polls a ready take before a due renewal |
+
+**Second review.** The advisor reviewed the finished diff and approved it, with nothing
+blocking. It ran the tests, clippy and the Wasm check, and mutated the driver and the
+storage; two mutations passed T2's matrix and T6: a renewal loop that ignores `None`,
+and a storage that sets the expiry half a TTL from `now`. Points 1 and 5 catch them
+(26.5's mutation check).
+
+| # | Point | Done |
+|---|---|---|
+| 1 | The audit took the expiry from the storage's own answer | A take's and a renewal's expiry is checked against `now` plus the TTL of the options; a `Held` answer names the holder and its expiry |
+| 2 | An unused intent of a process's earlier take could cover an effect in its later take | A release drops its take's unused intents. T6's late calls went from 10 seeds to 9 |
+| 3 | T6 asserted only a takeover and a late call | T6 collects the classes and asserts each was reached (26.5) |
+| 4 | The oracle was skipped silently when no take returned the run's end | The frozen matrix, T3 and T4 assert that one did; the audit counts `append_to_note` per key, in place of the abandon matrix's own count |
+| 5 | `LeaseLost` from a renewal counted `None` answers, not takes that stopped | After a renewal's `None` or a fenced append, the audit fails on any later append or effect of that take |
+| 6 | Docs: `now` read before the renewal; a `renew` that never returns; issue #25; section 24's "beside each step" | 26.1, the `Storage` docs, 26.6, Q2, and section 24's table; [rig-durable #25](https://github.com/radumarias/rig-durable/issues/25) cited in 26.6 and in the docs of `IdempotencyKey` and `ToolReplay::Unsafe` |

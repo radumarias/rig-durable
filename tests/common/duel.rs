@@ -342,17 +342,26 @@ struct Intent {
 ///
 /// - every take of the lease is the next epoch (E1), and takes a lease only once it was
 ///   released, or at a `now` at or past its expiry, or by the same owner reclaiming it;
+///   every lease taken or renewed expires a TTL after the `now` its writer passed, and
+///   every `Held` answer names the holder and its expiry;
 /// - an append is accepted only under the fence that holds the row (E2, E3), and a
 ///   fenced append or a renewal answered `None` comes from a fence that does not;
 /// - a renewal succeeds only for the fence that holds the row, and never after its
-///   release (E4);
-/// - each tool effect follows an accepted append of its own process that recorded the
-///   call's intent, with the call's key, and no intent is run twice (E5).
+///   release (E4); a take told by a renewal or an append that it lost the lease
+///   appends nothing more and starts no effect;
+/// - each tool effect follows an accepted append of the same take that recorded the
+///   call's intent, with the call's key, and no intent is run twice (E5); an intent
+///   left unrun when its take released the lease is not run later;
+/// - `append_to_note`, the tool not safe to repeat, runs at most once under a key.
 pub fn audit(world: &World) -> Result<Audit, String> {
+    let ttl = world.options.lease_ttl_ms;
     let mut audit = Audit::default();
     let mut holder: Option<Holder> = None;
     let mut intents: Vec<Intent> = Vec::new();
+    // The fences of takes that learned they lost the lease.
+    let mut stopped: Vec<Fence> = Vec::new();
     let mut keys: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut unsafe_keys: BTreeSet<String> = BTreeSet::new();
     for (i, record) in world.journal.records().iter().enumerate() {
         let at = |what: &str| format!("journal {i}: {what}: {record:?}");
         let process = record.process;
@@ -364,6 +373,10 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                 answer: Acquired::Taken(lease),
             } => {
                 let process = process.ok_or_else(|| at("no process"))?;
+                ensure(
+                    lease.expires_at_ms == now + ttl,
+                    at("a lease that does not expire a TTL after its take"),
+                )?;
                 let previous = holder.as_ref().map_or(0, |held| held.fence.epoch);
                 ensure(
                     lease.fence.epoch == previous + 1,
@@ -393,7 +406,11 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                 owner,
                 now,
                 reclaim,
-                answer: Acquired::Held { .. },
+                answer:
+                    Acquired::Held {
+                        owner: holding,
+                        expires_at_ms,
+                    },
             } => {
                 let held = holder.as_ref().ok_or_else(|| at("held, with no lease"))?;
                 ensure(
@@ -401,6 +418,10 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                         && *now < held.expires
                         && !(*reclaim && *owner == held.fence.owner),
                     at("held, though the lease could be taken"),
+                )?;
+                ensure(
+                    *holding == held.fence.owner && *expires_at_ms == held.expires,
+                    at("held, by another holder or until another time"),
                 )?;
             }
             Did::Renew {
@@ -416,6 +437,10 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     at("a take that lost the lease renewed it"),
                 )?;
                 ensure(!held.released, at("renewed after its release"))?;
+                ensure(
+                    *expires == now + ttl,
+                    at("a renewal that does not extend the lease by a TTL"),
+                )?;
                 audit.renewals += 1;
                 audit.renewed_after_expiry += usize::from(*now >= held.expires);
                 audit.lease_writes.push((process.unwrap(), *now));
@@ -431,6 +456,7 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     at("a renewal refused to the fence that holds the row"),
                 )?;
                 audit.lost_by_renewal += 1;
+                stopped.push(fence.clone());
             }
             Did::Release { fence } => {
                 if let Some(held) = holder.as_mut()
@@ -438,12 +464,18 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                 {
                     held.released = true;
                 }
+                // The take has ended: an intent it did not run is never run.
+                intents.retain(|intent| intent.used || intent.fence != *fence);
             }
             Did::Append {
                 fence,
                 events,
                 answer,
             } => {
+                ensure(
+                    !stopped.contains(fence),
+                    at("an append of a take that learned it lost the lease"),
+                )?;
                 let holds = holder.as_ref().is_some_and(|held| held.fence == *fence);
                 match answer {
                     Answered::Accepted => {
@@ -464,6 +496,7 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     Answered::Fenced => {
                         ensure(!holds, at("an append fenced under the row's fence"))?;
                         audit.lost_by_append += 1;
+                        stopped.push(fence.clone());
                     }
                     Answered::Failed(_) => {}
                 }
@@ -482,6 +515,16 @@ pub fn audit(world: &World) -> Result<Audit, String> {
                     })
                     .ok_or_else(|| at("a tool ran with no intent of its own process"))?;
                 intent.used = true;
+                ensure(
+                    !stopped.contains(&intent.fence),
+                    at("an effect of a take that learned it lost the lease"),
+                )?;
+                if *tool == "append_to_note" {
+                    ensure(
+                        unsafe_keys.insert(key.to_string()),
+                        at("`append_to_note` ran twice under one key"),
+                    )?;
+                }
                 let late = holder
                     .as_ref()
                     .is_none_or(|held| held.fence != intent.fence);

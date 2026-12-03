@@ -57,6 +57,8 @@ async fn renew<S: Storage>(
     let interval = renewal_interval(ttl_ms);
     loop {
         clock.sleep(interval).await;
+        // `now` is read before the call: a renewal that reaches the storage late extends
+        // the lease from that earlier time, which only shortens it.
         match storage.renew(&lease, ttl_ms, clock.now_ms()).await {
             Ok(Some(renewed)) => lease = renewed,
             Ok(None) => return RunError::LeaseLost,

@@ -132,7 +132,8 @@ impl fmt::Display for Seq {
 /// at the same time: a worker frozen while it ran one can wake after another worker ran
 /// the next. A call the model makes again after it was told that the first "may or may
 /// not have taken effect" is a new call, with a new key, and may also meet a late first
-/// call from a frozen worker (design note, section 26).
+/// call from a frozen worker (design note, section 26; fencing the effect itself is
+/// [issue #25](https://github.com/radumarias/rig-durable/issues/25)).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdempotencyKey {

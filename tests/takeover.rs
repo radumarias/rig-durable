@@ -403,6 +403,8 @@ fn frozen(
     let b_polls = duel.sides[1].polls;
     let what = format!("{mode:?}, A frozen after poll {n}, thawed at B's poll {m:?}");
     let (verdict, audit) = checked(&mut duel, script, &[], &what);
+    // A take returned the run's end, so the oracle ran.
+    assert!(verdict.is_some(), "{what}");
     // B took the lease within two ticks of its lapse, and at most once.
     assert!(audit.takeovers <= 1, "{what}: {audit:#?}");
     assert!(
@@ -486,13 +488,7 @@ fn a_frozen_worker_is_abandoned_once_its_lease_lapsed() {
             let events = world.events();
             grammar(&world.stored(), &events).unwrap_or_else(|error| panic!("{what}: {error}"));
             assert!(!resumed(&world), "{what}");
-            let appends = world
-                .probe
-                .seen()
-                .iter()
-                .filter(|seen| seen.tool == "append_to_note")
-                .count();
-            assert!(appends <= 1, "{what}");
+            // The audit checked that `append_to_note` ran at most once under its key.
             if verdict.is_none() {
                 let Some(Event::RunFinished(finished)) = events.last() else {
                     panic!("{what}: not finished");
@@ -538,7 +534,8 @@ fn a_worker_whose_clock_is_ahead_takes_over_without_harm() {
                 duel.finish();
                 let what = format!("{mode:?}, B joins after A's poll {n}, reverse {reverse}");
                 let a_lost = duel.ends_of(0).any(Ended::lease_lost);
-                let (_, audit) = checked(&mut duel, &script, &[], &what);
+                let (verdict, audit) = checked(&mut duel, &script, &[], &what);
+                assert!(verdict.is_some(), "{what}");
                 if a_lost {
                     assert!(audit.takeovers >= 1, "{what}: {audit:#?}");
                     lost += 1;
@@ -577,7 +574,8 @@ fn workers_under_one_owner_id() {
                 duel.finish();
                 let what = format!("{mode:?}, B joins after A's poll {n}, reclaim {reclaim}");
                 let a_lost = duel.ends_of(0).any(Ended::lease_lost);
-                let (_, audit) = checked(&mut duel, &script, &[], &what);
+                let (verdict, audit) = checked(&mut duel, &script, &[], &what);
+                assert!(verdict.is_some(), "{what}");
                 if reclaim {
                     // B may reclaim the lease after A's last append, before its release.
                     assert!(!a_lost || audit.reclaims > 0, "{what}: {audit:#?}");
@@ -818,13 +816,14 @@ impl Rng {
 /// its own mode and by `start` or `resume`; each is frozen at random for up to three
 /// leases at a time; B arrives at a random round, and in a quarter of the duels its
 /// clock is ahead by up to two leases; a quarter of the worlds are slow. A takeover
-/// counts as a restart, so the limit is high.
+/// counts as a restart, so the limit is high. Every class of schedule of T2 is reached.
 #[test]
 fn random_duels() {
     let scripts = [
         Script::new(Shape::Section8, false, 10),
         Script::new(Shape::ThreeTurns, true, 10),
     ];
+    let mut coverage = Coverage::default();
     let (mut takeovers, mut late) = (Vec::new(), Vec::new());
     for seed in 0..300 {
         let mut rng = Rng(seed);
@@ -865,6 +864,7 @@ fn random_duels() {
         let what = format!("seed {seed}");
         let (verdict, audit) = checked(&mut duel, script, &[], &what);
         assert!(verdict.is_some(), "{what}");
+        coverage.add(verdict, &audit);
         if audit.takeovers > 0 {
             takeovers.push(seed);
         }
@@ -873,9 +873,9 @@ fn random_duels() {
         }
     }
     eprintln!(
-        "{} of 300 seeds with a takeover, {} with a late call by a thawed worker: {late:?}",
+        "{} of 300 seeds with a takeover, {} with a late call by a thawed worker: {late:?}\n{coverage:?}",
         takeovers.len(),
         late.len()
     );
-    assert!(!takeovers.is_empty() && !late.is_empty());
+    coverage.assert_complete();
 }
