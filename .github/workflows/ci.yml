@@ -90,9 +90,11 @@ jobs:
       - run: cargo +1.97.1 build --features conformance,sqlite,mcp
       - run: cargo +1.97.1 build --target wasm32-unknown-unknown --features conformance,opfs
 
-  # The OPFS backend in headless Chromium: the conformance suite in a dedicated worker,
-  # a reload, a browser restart, a second worker refused, and SIGKILL while appending. Also
-  # the browser example: built for wasm32 and run in the same browser.
+  # The OPFS backend in headless Chromium: the conformance suite in a dedicated worker
+  # (on `open`, `open_in` and a host's connection), a reload, a browser restart, a second
+  # worker refused, SIGKILL while appending, and two tabs running agents on their own
+  # directories through a kill. Also the browser example: built for wasm32 and run in the
+  # same browser.
   browser:
     runs-on: ubuntu-latest
     steps:

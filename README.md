@@ -123,6 +123,8 @@ the plan.
   are stable.
 - A conformance case is added or tightened only in a minor release.
 - The minimum supported Rust version, 1.97.1, is raised only in a minor release.
+- With `sqlite` or `opfs`, `rusqlite` 0.43 is in the API, through `from_connection`, and
+  is re-exported as `rig_durable::rusqlite`. Upgrading it is a new minor release.
 
 ## Where the log is kept
 
@@ -134,6 +136,14 @@ the plan.
   browser being killed while it writes, with no acknowledged write lost. A power cut
   was not tested and is not promised. Firefox and Safari have not been tested yet.
   Call `navigator.storage.persist()` so that the browser does not evict the data.
+  `OpfsStorage::open(name)` keeps the file in the OPFS directory `rig-durable`, which
+  one worker of the origin can hold at a time. `OpfsStorage::open_in(directory, name)`
+  keeps it in a directory you name, such as one per vault or account, so that workers
+  on different directories, in different tabs, run side by side.
+- On a connection you opened: `SqliteStorage::from_connection` and
+  `OpfsStorage::from_connection` keep the log on it, for example in a file beside your
+  own data or on your own OPFS pool. The database must hold only the log; your journal
+  mode is kept, except `OFF` and `MEMORY`, which are refused.
 
 ## Credits
 

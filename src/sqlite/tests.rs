@@ -121,6 +121,129 @@ fn opening_twice_keeps_the_data() {
     assert_eq!(block_on(second.load(&run, Seq::ZERO)).unwrap().len(), 1);
 }
 
+/// The conformance suite on connections a host opened, one file per case, in the
+/// journal mode `journal` (`None` keeps the default, a rollback journal).
+fn host_conformance(journal: Option<&str>) {
+    let dir = dir();
+    let mut n = 0;
+    let report = block_on(conformance::run_with_faults(|| {
+        n += 1;
+        let path = dir.path().join(format!("host-{n}.db"));
+        async move {
+            let conn = Connection::open(path).unwrap();
+            if let Some(mode) = journal {
+                conn.pragma_update(None, "journal_mode", mode).unwrap();
+            }
+            SqliteStorage::from_connection(conn).unwrap()
+        }
+    }));
+    report.assert_ok();
+    assert_eq!(
+        report.passed.len(),
+        conformance::Case::ALL.len() + conformance::Case::FAULTS.len()
+    );
+}
+
+#[test]
+fn the_conformance_suite_passes_on_a_host_connection() {
+    host_conformance(None);
+}
+
+#[test]
+fn the_conformance_suite_passes_on_a_host_connection_in_wal_mode() {
+    host_conformance(Some("wal"));
+}
+
+#[test]
+fn a_host_connection_keeps_its_journal_mode_and_gets_full_sync() {
+    let dir = dir();
+    for (mode, want) in [
+        (None, "delete"),
+        (Some("wal"), "wal"),
+        (Some("truncate"), "truncate"),
+    ] {
+        let conn = Connection::open(dir.path().join(format!("{want}.db"))).unwrap();
+        if let Some(mode) = mode {
+            conn.pragma_update(None, "journal_mode", mode).unwrap();
+        }
+        let storage = SqliteStorage::from_connection(conn).unwrap();
+        assert_eq!(pragma(&storage, "journal_mode"), want);
+        // 2 is FULL.
+        assert_eq!(pragma(&storage, "synchronous"), "2");
+        assert_eq!(pragma(&storage, "user_version"), SCHEMA_VERSION.to_string());
+    }
+}
+
+#[test]
+fn a_host_connection_without_a_journal_on_disk_is_refused() {
+    let dir = dir();
+    let path = dir.path().join("off.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "off").unwrap();
+    for conn in [Connection::open_in_memory().unwrap(), conn] {
+        let error = SqliteStorage::from_connection(conn).unwrap_err();
+        let error = std::error::Error::source(&error).unwrap().to_string();
+        assert!(error.contains("journal mode"), "{error}");
+    }
+    // Nothing was written: the file has no tables.
+    let tables: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tables, 0);
+}
+
+#[test]
+fn a_host_database_with_tables_of_its_own_is_refused_and_left_alone() {
+    let dir = dir();
+    let path = dir.path().join("host.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    let error = SqliteStorage::from_connection(conn).unwrap_err();
+    let error = std::error::Error::source(&error).unwrap().to_string();
+    assert!(error.contains("not a log"), "{error}");
+    let conn = Connection::open(&path).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(tables, ["notes"]);
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 0);
+}
+
+#[test]
+fn a_host_connection_and_open_read_the_same_log() {
+    let dir = dir();
+    let path = dir.path().join("runs.db");
+    let lease = write_log(&SqliteStorage::open(&path).unwrap());
+    let host = SqliteStorage::from_connection(Connection::open(&path).unwrap()).unwrap();
+    check_data(&host);
+    // And the other way round: what the host connection appends, `open` reads.
+    block_on(host.append(
+        &lease.run,
+        &lease.fence,
+        Seq::new(3),
+        &[event(kind::RUN_FINISHED, 4)],
+    ))
+    .unwrap();
+    drop(host);
+    let reopened = SqliteStorage::open(&path).unwrap();
+    assert_eq!(block_on(reopened.open_runs()).unwrap(), []);
+    assert_eq!(
+        block_on(reopened.load(&lease.run, Seq::ZERO))
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
 /// What the restart tests write: a leased run with three events and a finished run.
 fn write_log(storage: &SqliteStorage) -> Lease {
     let run = run_id("chat-1");

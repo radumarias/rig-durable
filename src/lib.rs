@@ -112,6 +112,9 @@
 //!   MCP `_meta` keys are stable.
 //! - A conformance case is added or tightened only in a minor release.
 //! - The minimum supported Rust version, 1.97.1, is raised only in a minor release.
+//! - With `sqlite` or `opfs`, `rusqlite` 0.43 is in the API (`from_connection` on
+//!   `SqliteStorage` and `OpfsStorage`) and is re-exported as `rusqlite`. Upgrading it is
+//!   a new minor release.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -164,6 +167,14 @@ compile_error!(
 pub use rig_agent;
 /// The `rig-core` crate this build pins, whose types are in this crate's API.
 pub use rig_core;
+/// The `rusqlite` crate this build uses, whose `Connection` a host hands to
+/// `SqliteStorage::from_connection` or `OpfsStorage::from_connection`.
+#[cfg(any(
+    all(feature = "sqlite", not(target_arch = "wasm32")),
+    all(feature = "opfs", target_arch = "wasm32", target_os = "unknown")
+))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "sqlite", feature = "opfs"))))]
+pub use rusqlite;
 
 pub use agent::{DroppedCall, DurableAgent, DurableOptions, Forked, Progress, RunInput};
 pub use clock::{Clock, SystemClock};

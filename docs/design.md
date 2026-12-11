@@ -3105,3 +3105,145 @@ The advisor's answers, taken as the decisions:
 | Review 2: takeovers count toward the pending limit | Said in the field's docs, with advice for hosts with many workers |
 | Review 2: the `finish`-on-error path | 31.11 says it is tested in parts, not as a whole |
 
+
+## 32. Changes made by D-17
+
+Row D-17: "`OpfsStorage` in a directory the host names: today `OpfsStorage::open(name)`
+installs one OPFS VFS over the directory `rig-durable`, so only one tab per origin can
+run an agent, whatever vault it serves, and a host cannot keep the log beside its own
+data because `SqliteStorage::init` is crate-private. Add `OpfsStorage::open_in(directory,
+name)` (its own VFS pool per directory) and a public way to init the schema on a
+connection the host opened". Done when: "Two workers in two tabs of one origin each run
+an agent on their own directory at the same time and both resume after a kill; a log
+opened on a host connection passes the storage conformance suite; `open(name)` keeps
+working on existing logs". Found by Robsidian's agent loop, which wants one log per
+vault, beside the vault's database in the vault's own sahpool.
+
+### 32.1 The API
+
+```rust
+impl OpfsStorage {                    // feature `opfs`, wasm32-unknown-unknown
+    pub async fn open(name: &str) -> Result<Self, StorageError>;   // = open_in("rig-durable", name)
+    pub async fn open_in(directory: &str, name: &str) -> Result<Self, StorageError>;
+    pub fn from_connection(conn: rusqlite::Connection) -> Result<Self, StorageError>;
+}
+impl SqliteStorage {                  // feature `sqlite`, native
+    pub fn from_connection(conn: rusqlite::Connection) -> Result<Self, StorageError>;
+}
+pub use rusqlite;                     // with `sqlite` (native) or `opfs` (wasm32)
+```
+
+All additive. `open_in` and `from_connection` are associated functions of an existing
+type, so no new type, option struct or setter is needed: the directory and the
+connection are the only inputs, and neither has a sensible default to grow from.
+
+### 32.2 One pool per directory
+
+`open_in` normalizes `directory` as `sqlite-wasm-vfs` 0.3.0 does (empty components
+dropped, joined by `/`; `.`, `..` and NUL refused, here with a clear error before the
+pool sees them), and installs a sync-access-handle pool over it, named
+`rig-durable-opfs:<directory>`. Over `rig-durable` the name stays `rig-durable-opfs`, so
+`open(name)` is exactly the 0.1.0 open: same VFS name, same directory, same file name,
+same schema. The VFS name is not stored on disk (the pool's file headers hold the
+database names), so it could change, but keeping it costs nothing. A database is keyed
+by `(directory, name)` in the worker's table of open databases, so two directories may
+hold databases of the same name, and a second `open_in` of one returns the same
+connection, as `open` did. Opens stay serialized by one async lock per worker.
+
+The lock of section 11 is now per directory: a worker that has a directory's pool
+installed holds an exclusive sync access handle on each file there, and another worker
+of the origin is refused in that directory only. A host with one directory per vault
+therefore runs one agent per vault, each in the worker that holds the vault, in any
+number of tabs. A nested directory is fine: the pool skips subdirectories when it scans
+its own.
+
+**A directory whose pool is already installed in this worker.** `sqlite-wasm-vfs`
+allows one pool per directory per worker and finds a pool by its VFS name:
+
+- installed by an earlier `open_in` (or `open`) in this worker: the same VFS name, so
+  the pool is reused, resumed first if it was paused, and given its spare slots;
+- installed by the host under its own VFS name: `install` answers `DirectoryInUse`, and
+  `open_in` fails with `StorageError::Backend` whose message names the directory and
+  says to open the database on that pool and pass the connection to `from_connection`.
+  Reusing the host's pool by guessing its VFS name was rejected: the pool's management
+  (capacity, pause, clear) is the host's, and `sqlite-wasm-vfs` has no lookup by
+  directory.
+
+### 32.3 A connection the host opened
+
+`from_connection` is the native `init` with the journal mode left to the host:
+
+- It refuses `journal_mode` `OFF` and `MEMORY` (every in-memory database has the
+  latter), since `append` returns `Ok` only once its events are durable. `DELETE`,
+  `TRUNCATE`, `PERSIST` and, natively, `WAL` are kept as the host set them. The native
+  `open` still requires WAL and `open_in` still sets `DELETE`.
+- It sets a five-second busy timeout and `synchronous = FULL` on the connection, which
+  is the storage's from then on.
+- It refuses, untouched, a database with tables and no schema version of this crate
+  (`user_version` 0). The schema lives in `PRAGMA user_version` and in tables named
+  `events` and `leases`, so the log cannot share a database with the host's data; it
+  shares the host's directory, pool or VFS instead, in a file of its own. `open` and
+  `open_in` keep their 0.1.0 behaviour on such a file (tables added), since nothing has
+  been reported there and it is not this row's.
+
+On OPFS the host keeps free slots in its pool for the log: the database file, its
+rollback journal during each write and one spare for a statement journal, the same
+three that `open_in` keeps (section 23). The host also keeps to one connection per file,
+which the pool VFS does not coordinate.
+
+**`rusqlite` in the API.** The connection is a `rusqlite` 0.43 `Connection`, so
+`rusqlite` is now in the public API, against the reason given for finding 14 of the API
+review (keep `rusqlite`, 0.x, out of the API). There is no way round it for a connection
+the host opened: `unsafe` is forbidden in this crate, so a raw `sqlite3*` is out, and a
+VFS name alone (`open_on_vfs(vfs, name)`) would serve Robsidian but not a host that sets
+up its connection itself (a key, its own flags or pragmas). The cost is small in
+practice: `libsqlite3-sys` is a `links = "sqlite3"` crate, so a host that links SQLite
+through `rusqlite` already has to use this crate's `rusqlite` minor version. `rusqlite` is
+re-exported as `rig_durable::rusqlite`, and the "Versions and stability" lists say that
+upgrading it is a new minor release, as for Rig.
+
+### 32.4 Tests, by clause of "Done when"
+
+- **Two tabs, two directories, one kill.** `tests/browser/run.mjs`, check 5. Two pages of
+  one persistent Chromium context (two tabs of one origin), each with its own dedicated
+  worker, call `agent_start` at the same time: the scripted agent of the examples, on
+  the log `agent.sqlite3` in `app/vault-a` and in `app/vault-b`, runs until its
+  `append_to_note` call has done its work and then waits inside the tool forever. Both
+  calls return 1 (the tool ran once), so both runs are inside their tool and both
+  workers hold their own directory's pool at once; the first tab's worker also holds
+  the `rig-durable` pool of check 4. The browser and all its processes are then killed
+  with SIGKILL. After a restart, two new tabs call `agent_resume` at the same time; each
+  finds only its own run open, resumes it to the expected answer without running the
+  tool again (0 runs), and leaves no run open. Owner ids are stable per directory, so
+  each resume reclaims its own lease at once.
+- **A log on a host connection passes the conformance suite.** In the browser, check 1
+  runs the suite with faults three times: on `open`, on `open_in("app/conformance",
+  ..)`, and on `from_connection` with connections opened on a pool the test installs as
+  a host would (VFS `host-app`, directory `host-app/data`). Natively,
+  `src/sqlite/tests.rs` runs it on `SqliteStorage::from_connection` over files in the
+  default rollback-journal mode and in WAL mode. Also: `open_in` on the host pool's
+  directory gives the error of 32.2 (browser); a host connection keeps its journal
+  mode and gets `synchronous = FULL`; `OFF` and `MEMORY` are refused; a database with
+  tables of its own is refused and left as it was; a log written by `open` is read
+  through a host connection and the other way round (native).
+- **`open(name)` keeps working on existing logs.** Checks 2 to 4 still open their logs
+  with `open`, across a reload, a second worker and a browser restart. Beyond CI, a
+  log written by the harness of `main` at `9b6386c` (before this row) in a persistent
+  profile was read by this row's harness with `open` on the same origin: see 32.5.
+
+### 32.5 What was observed
+
+Headless Chromium from Playwright 1.63, Linux, one machine, on 2026-12-11:
+
+- `node tests/browser/run.mjs` passes every check. The conformance suite with faults
+  passes 22 of 22 cases on `open`, on `open_in` and on `from_connection`. In check 5 the
+  kill took 8 processes; after the restart both resumes opened their directory at the
+  first attempt and each tool had run once in all.
+- With `open_in` changed to ignore its directory (every open in `rig-durable`, as
+  before this row), check 5 fails: the second tab's `agent_start` is refused with
+  `NoModificationAllowedError` while the first tab's worker holds the pool.
+- A log written by the harness of `9b6386c` (`write("legacy.db")`, five events under two
+  leases and a finished run) in a persistent profile, then read on the same origin and
+  profile by this row's harness (`read("legacy.db")`, through `open`), reads back the
+  same, and the next take is epoch 3. This was run once by hand, with a script outside
+  the repository, and is not in CI: it needs two builds of the harness.
