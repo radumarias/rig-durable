@@ -7,10 +7,15 @@
 // harness, serves tests/browser/web on http://localhost (a secure context, which OPFS
 // needs) and checks, in a persistent browser profile:
 //
-//   1. the conformance suite, with faults, passes inside a dedicated worker;
+//   1. the conformance suite, with faults, passes inside a dedicated worker, on databases
+//      from `open`, from `open_in` and from `from_connection` on the host's own pool,
+//      and `open_in` refuses a directory the host's pool holds;
 //   2. a log and its lease rows survive a reload of the page and a restart of the browser;
 //   3. while one worker holds the database, a second worker cannot open it;
-//   4. the browser killed with SIGKILL while appending loses no append that returned Ok.
+//   4. the browser killed with SIGKILL while appending loses no append that returned Ok;
+//   5. two tabs each run an agent on a log in their own directory at the same time, the
+//      browser is killed with both runs inside a tool, and both runs resume, with the
+//      tool run once each.
 //
 // It exits non-zero on the first failed check.
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -33,7 +38,7 @@ if (!process.argv.includes('--no-build')) {
   run('cargo', ['build', '--release', '--target', 'wasm32-unknown-unknown']);
   run('wasm-bindgen', [
     '--target', 'web', '--no-typescript', '--out-dir', join(web, 'pkg'),
-    join(here, 'target/wasm32-unknown-unknown/release/rig_durable_browser_tests.wasm'),
+    join(process.env.CARGO_TARGET_DIR ?? join(here, 'target'), 'wasm32-unknown-unknown/release/rig_durable_browser_tests.wasm'),
   ]);
 }
 
@@ -111,14 +116,19 @@ try {
   await launch();
   let page = await open();
 
-  // 1. The conformance suite, in the worker.
-  const report = JSON.parse(await call(page, 'conformance', `conformance-${Date.now()}`));
-  if (report.failed.length) {
-    for (const f of report.failed) console.log(`FAIL ${f.case}: ${f.message}`);
+  // 1. The conformance suite, in the worker, on each way to open a database.
+  for (const how of ['open', 'open_in', 'host']) {
+    const report = JSON.parse(await call(page, 'conformance', how, `conformance-${how}-${Date.now()}`));
+    if (report.failed.length) {
+      for (const f of report.failed) console.log(`FAIL ${how} ${f.case}: ${f.message}`);
+    }
+    assert.deepEqual(report.failed, [], `conformance failures (${how})`);
+    assert.equal(report.passed.length, report.expected, `every case ran (${how})`);
+    ok(`conformance suite with faults (${how})`, { passed: report.passed.length });
   }
-  assert.deepEqual(report.failed, [], 'conformance failures');
-  assert.equal(report.passed.length, report.expected, 'every case ran');
-  ok('conformance suite with faults', { passed: report.passed.length });
+  const held = await call(page, 'open_in_host_directory');
+  assert.match(held, /another pool in this worker holds the directory "host-app\/data".*from_connection/);
+  ok('open_in refuses a directory the host\'s pool holds', { error: held });
 
   // 2. A log and its leases survive a reload and a restart.
   const db = 'reload.db';
@@ -180,6 +190,35 @@ try {
     crash.rounds.push({ acked, inLog: last, killed, attempts: attempt });
   }
   ok('SIGKILL while appending loses no acknowledged append', crash);
+
+  // 5. Two tabs of the origin, each with its own worker, run an agent at the same time,
+  //    each on the log `agent.sqlite3` in its own directory. Each run stops inside its
+  //    `append_to_note` call once the tool has done its work, and the browser is killed
+  //    with both runs there. After a restart both tabs resume their run at the same time:
+  //    each finds only its own run open, gets the answer, and does not run the tool again.
+  const tabs = [
+    { directory: 'app/vault-a', run: 'chat-a' },
+    { directory: 'app/vault-b', run: 'chat-b' },
+  ];
+  // The first tab's worker also holds the `rig-durable` pool of check 4.
+  let pages = [page, await open()];
+  const started = await Promise.all(tabs.map((tab, i) => call(pages[i], 'agent_start', tab.directory, tab.run)));
+  assert.deepEqual(started, [1, 1], 'append_to_note ran once in each tab before the kill');
+  const killed = killBrowser();
+  try { await context.close(); } catch {}
+  await launch();
+  pages = [await open(), await open()];
+  const resumed = await Promise.all(tabs.map((tab, i) => callRetry(pages[i], 'agent_resume', tab.directory, tab.run)));
+  const two = { killed, tabs: [] };
+  tabs.forEach((tab, i) => {
+    const result = JSON.parse(resumed[i].value);
+    assert.deepEqual(result.open_runs, [tab.run], `the open runs of ${tab.directory}`);
+    assert.equal(result.answered, true, `the answer in ${tab.directory}: ${result.answer}`);
+    assert.equal(result.appended, 0, `append_to_note ran again in ${tab.directory}`);
+    assert.equal(result.open_after, 0, `${tab.directory} has a run still open`);
+    two.tabs.push({ directory: tab.directory, toolRuns: started[i] + result.appended, attempts: resumed[i].attempt });
+  });
+  ok('two tabs run agents on their own directories at once and both resume after a kill', two);
 } finally {
   try { await context?.close(); } catch {}
   server.close();

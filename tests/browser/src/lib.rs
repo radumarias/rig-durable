@@ -2,14 +2,25 @@
 //! worker of `web/worker.js` and answers JSON for `run.mjs` to check. Numbers are
 //! returned as `f64`, which JavaScript reads without `BigInt`.
 
+#[path = "../../../examples/common/mod.rs"]
+mod common;
+
 use std::cell::RefCell;
 use std::fmt::Display;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{ANSWER, Crash, PROMPT, Transcript, agent, chain, first_model, second_model};
+use rig_durable::rig_core::tool::ToolContext;
+use rig_durable::rusqlite::{Connection, OpenFlags};
 use rig_durable::{
-    Acquired, LOG_FORMAT, Lease, NewEvent, OpfsStorage, RunId, Seq, Storage, StorageError,
-    StoredEvent, conformance, kind,
+    Acquired, DurableAgent, DurableOptions, LOG_FORMAT, Lease, NewEvent, OpfsStorage, RunId,
+    RunInput, Seq, Storage, StorageError, StoredEvent, conformance, kind,
 };
 use serde_json::{Value, json};
+use sqlite_wasm_rs::WasmOsCallback;
+use sqlite_wasm_vfs::sahpool::{self, OpfsSAHPoolCfgBuilder};
 use wasm_bindgen::prelude::*;
 
 /// The lease ttl of the reload test, in milliseconds.
@@ -73,23 +84,62 @@ fn start() {
     console_error_panic_hook::set_once();
 }
 
-/// Runs the conformance suite with faults, on a new database `{prefix}-{n}.db` per case.
+/// Opens the database `name` as `how` says: `"open"` with [`OpfsStorage::open`],
+/// `"open_in"` with [`OpfsStorage::open_in`] in the directory [`DIRECTORY`], and `"host"`
+/// with [`OpfsStorage::from_connection`] on a connection opened on the host's own pool.
+async fn open_as(how: &str, name: &str) -> Result<OpfsStorage, JsValue> {
+    match how {
+        "open" => OpfsStorage::open(name).await.map_err(err),
+        "open_in" => OpfsStorage::open_in(DIRECTORY, name).await.map_err(err),
+        "host" => OpfsStorage::from_connection(host_connection(name).await?).map_err(err),
+        _ => Err(js(format!("no way to open called {how:?}"))),
+    }
+}
+
+/// The directory of the `"open_in"` conformance run.
+const DIRECTORY: &str = "app/conformance";
+
+/// The VFS name and the OPFS directory of the host's own pool, which a host such as a
+/// notes app installs for its own databases.
+const HOST_VFS: &str = "host-app";
+const HOST_DIRECTORY: &str = "host-app/data";
+
+/// A connection to `name` on the host's pool, opened as a host opens its own databases.
+/// The host installs its pool and keeps free slots in it: one for the new file, one for
+/// its rollback journal and one for a statement journal.
+async fn host_connection(name: &str) -> Result<Connection, JsValue> {
+    let config = OpfsSAHPoolCfgBuilder::new()
+        .vfs_name(HOST_VFS)
+        .directory(HOST_DIRECTORY)
+        .build();
+    let pool = sahpool::install::<WasmOsCallback>(&config, false)
+        .await
+        .map_err(err)?;
+    let files = sqlite_wasm_rs::vfs::VfsFilesManager::len(&pool).map_err(err)?;
+    pool.ensure_capacity(files + 3).await.map_err(err)?;
+    Connection::open_with_flags_and_vfs(
+        name,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        HOST_VFS,
+    )
+    .map_err(err)
+}
+
+/// Runs the conformance suite with faults, on a new database `{prefix}-{n}.db` per case,
+/// each opened as `how` says (see [`open_as`]).
 #[wasm_bindgen]
-pub async fn conformance(prefix: String) -> Result<String, JsValue> {
+pub async fn conformance(how: String, prefix: String) -> Result<String, JsValue> {
     // An open that fails is reported here; inside the suite it could only panic.
-    drop(
-        OpfsStorage::open(&format!("{prefix}-0.db"))
-            .await
-            .map_err(err)?,
-    );
+    drop(open_as(&how, &format!("{prefix}-0.db")).await?);
     let mut n = 0;
     let report = conformance::run_with_faults(|| {
         n += 1;
         let name = format!("{prefix}-{n}.db");
+        let how = how.clone();
         async move {
-            OpfsStorage::open(&name)
+            open_as(&how, &name)
                 .await
-                .unwrap_or_else(|error| panic!("open {name}: {error}"))
+                .unwrap_or_else(|error| panic!("open {name}: {error:?}"))
         }
     })
     .await;
@@ -103,6 +153,17 @@ pub async fn conformance(prefix: String) -> Result<String, JsValue> {
             .collect::<Vec<_>>(),
     })
     .to_string())
+}
+
+/// What `open_in` answers for the directory of the host's pool, which is installed in
+/// this worker under a VFS name of the host's: the error's text.
+#[wasm_bindgen]
+pub async fn open_in_host_directory() -> Result<String, JsValue> {
+    drop(host_connection("probe.db").await?);
+    match OpfsStorage::open_in(HOST_DIRECTORY, "log.db").await {
+        Ok(_) => Err(js("open_in opened a directory the host's pool holds")),
+        Err(error) => Ok(chain(&error)),
+    }
 }
 
 /// Writes the reload test's data into the new database `name`: run `survivor` with five
@@ -287,4 +348,97 @@ pub async fn crash_check(name: String, now_ms: f64) -> Result<f64, JsValue> {
     }
     crash_append().await?;
     Ok(last)
+}
+
+/// The log's file name in each directory of the two-tab test.
+const AGENT_LOG: &str = "agent.sqlite3";
+
+/// A stable owner id per directory, so that the worker that opens the directory after a
+/// kill takes its own leases back at once. Only one worker of the origin can hold a
+/// directory, so no other worker uses the id.
+fn agent_options(directory: &str) -> DurableOptions {
+    DurableOptions::default()
+        .with_owner(format!("worker-{directory}"))
+        .with_reclaim_own_leases(true)
+}
+
+/// Starts run `run` of the scripted agent on the log `agent.sqlite3` in `directory`, and
+/// returns once its `append_to_note` call has done its work: the number of times that
+/// tool has run in this worker, 1. The run stays inside the tool, which never returns,
+/// until the worker dies, so the call's result is never logged.
+#[wasm_bindgen]
+pub async fn agent_start(directory: String, run: String) -> Result<f64, JsValue> {
+    let storage = OpfsStorage::open_in(&directory, AGENT_LOG)
+        .await
+        .map_err(err)?;
+    let run = run_id(&run);
+    let appended = Arc::new(AtomicUsize::new(0));
+    let (crash, crashed) = Crash::new();
+    let durable = DurableAgent::new(
+        agent(
+            first_model(),
+            &appended,
+            Some(crash),
+            &Transcript::default(),
+        ),
+        storage,
+        agent_options(&directory),
+    )
+    .map_err(err)?;
+    let ended = Rc::new(RefCell::new(None));
+    let report = ended.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = durable
+            .start(run, RunInput::new(PROMPT), ToolContext::new())
+            .await;
+        *report.borrow_mut() = Some(match result {
+            Ok(response) => format!("the run ended: {}", response.output()),
+            Err(error) => format!("the run failed: {}", chain(&error)),
+        });
+    });
+    // The sender is dropped when the run ends without reaching the tool.
+    if crashed.await.is_err() {
+        return Err(js(ended
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| "the run ended before its tool ran".into())));
+    }
+    Ok(appended.load(Ordering::SeqCst) as f64)
+}
+
+/// Resumes run `run` on the log in `directory`, after [`agent_start`]'s worker was
+/// killed. Returns the open runs before the resume, the answer, whether it is the
+/// expected one, and how many times `append_to_note` ran in this worker.
+#[wasm_bindgen]
+pub async fn agent_resume(directory: String, run: String) -> Result<String, JsValue> {
+    let storage = OpfsStorage::open_in(&directory, AGENT_LOG)
+        .await
+        .map_err(err)?;
+    let appended = Arc::new(AtomicUsize::new(0));
+    let durable = DurableAgent::new(
+        agent(second_model(), &appended, None, &Transcript::default()),
+        storage,
+        agent_options(&directory),
+    )
+    .map_err(err)?;
+    let open_runs: Vec<_> = durable
+        .open_runs()
+        .await
+        .map_err(err)?
+        .iter()
+        .map(|run| run.as_str().to_owned())
+        .collect();
+    let response = durable
+        .resume(run_id(&run), ToolContext::new())
+        .await
+        .map_err(err)?;
+    let answer = response.output().to_string();
+    Ok(json!({
+        "open_runs": open_runs,
+        "answered": answer == ANSWER,
+        "answer": answer,
+        "appended": appended.load(Ordering::SeqCst),
+        "open_after": durable.open_runs().await.map_err(err)?.len(),
+    })
+    .to_string())
 }

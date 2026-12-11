@@ -42,6 +42,19 @@ break. See "Versions and stability" in the README for what is promised across ve
   close a submitted call, then call `LongPoll::cancel`, best effort. `Progress::Polled`
   shows each pending poll on the stream. Design note, section 31.
 - `DecodeError::NotInFormat`: a row of a kind its log format does not have.
+- `OpfsStorage::open_in(directory, name)`: the log in a pool over an OPFS directory the
+  host names, one pool per directory, so that workers serving different directories (in
+  different tabs of one origin) run agents side by side. `OpfsStorage::open(name)` is
+  `open_in("rig-durable", name)` and opens the logs it wrote before. A directory that a
+  pool of the host's already holds in the worker is refused with a message that points
+  to `from_connection`. Design note, section 32.
+- `OpfsStorage::from_connection(conn)` and `SqliteStorage::from_connection(conn)`: the
+  log on a `rusqlite` connection the host opened, for example on the host's own OPFS
+  pool, with the tables created or migrated. The host's journal mode is kept, and `OFF`
+  and `MEMORY` are refused; a database with tables of its own and no schema version of
+  this crate is refused and left as it is.
+- `rusqlite` (0.43) is re-exported as `rig_durable::rusqlite` with `sqlite` or `opfs`,
+  since its `Connection` is now in the API.
 
 ### Changed
 

@@ -39,7 +39,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `wasm32`, where `OpfsStorage` (feature `opfs`) is the file-backed backend. SQLite
 /// is bundled and built from source, so no system SQLite is needed. [`open`](Self::open)
 /// sets `journal_mode = WAL` and `synchronous = FULL`, so that `append` returns `Ok` only
-/// once its events are on disk, also across a power cut.
+/// once its events are on disk, also across a power cut. A host that opens the
+/// database itself hands its connection to [`from_connection`](Self::from_connection).
 ///
 /// ```
 /// use rig_durable::{Acquired, Seq, SqliteStorage, Storage};
@@ -104,6 +105,12 @@ enum SqliteError {
     OutOfRange { what: &'static str, value: u64 },
     #[error("the database holds an invalid {0}")]
     Corrupt(String),
+    #[error(
+        "the connection's journal mode `{mode}` keeps no journal on disk, so a commit is not durable"
+    )]
+    NotDurable { mode: String },
+    #[error("the database has tables and no rig-durable schema version, so it is not a log")]
+    NotALog,
 }
 
 impl From<SqliteError> for StorageError {
@@ -149,11 +156,49 @@ impl SqliteStorage {
         Self::init(Connection::open_in_memory()?, None)
     }
 
+    /// Keeps the log on `conn`, a connection the host opened, creating the tables if they
+    /// are missing.
+    ///
+    /// For a host that opens the database itself: on its own path or VFS, with its own
+    /// flags, or beside its own data. The database must hold only this log, since the
+    /// schema is kept in `PRAGMA user_version` and the tables are named `events` and
+    /// `leases`: a database that has tables of its own and no schema version of this
+    /// crate is refused. The connection is the storage's from then on: nothing else may
+    /// write to that database file, except another `SqliteStorage`.
+    ///
+    /// The journal mode is the host's to choose, `WAL` or a rollback journal; a mode that
+    /// keeps no journal on disk, `OFF` or `MEMORY` (as every database in memory has), is
+    /// refused, since `append` must not return `Ok` before its events are durable. On the
+    /// connection this sets a busy timeout of five seconds and `synchronous = FULL`.
+    /// Creates or migrates the tables as [`open`](Self::open) does, and refuses a database
+    /// written by a newer version of this crate.
+    ///
+    /// The connection is a `rusqlite` 0.43 one, re-exported as
+    /// [`rig_durable::rusqlite`](crate::rusqlite).
+    ///
+    /// ```
+    /// use rig_durable::SqliteStorage;
+    /// use rig_durable::rusqlite::Connection;
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("rig-durable-doc-host-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir).unwrap();
+    /// // The host opens the file as it opens its own databases.
+    /// let conn = Connection::open(dir.join("agent.sqlite3")).unwrap();
+    /// conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    /// let storage = SqliteStorage::from_connection(conn).unwrap();
+    /// # drop(storage);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_connection(conn: Connection) -> Result<Self, StorageError> {
+        Self::init_host(conn)
+    }
+
     /// Sets up `conn`: the busy timeout, `journal` as the journal mode unless it is
     /// `None` (a database in memory), `synchronous = FULL`, and the tables. Refuses a
     /// database that will not switch to `journal`.
     pub(crate) fn init(
-        mut conn: Connection,
+        conn: Connection,
         journal: Option<&'static str>,
     ) -> Result<Self, StorageError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -164,9 +209,30 @@ impl SqliteStorage {
                 return Err(SqliteError::JournalMode { wanted, got }.into());
             }
         }
+        Self::setup(conn, false)
+    }
+
+    /// Sets up `conn`, a connection the host opened, keeping its journal mode: refuses
+    /// `OFF` and `MEMORY`, and a database with tables of its own and no schema version
+    /// of this crate. Then as [`init`](Self::init).
+    pub(crate) fn init_host(conn: Connection) -> Result<Self, StorageError> {
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if ["off", "memory"]
+            .iter()
+            .any(|kept| mode.eq_ignore_ascii_case(kept))
+        {
+            return Err(SqliteError::NotDurable { mode }.into());
+        }
+        Self::setup(conn, true)
+    }
+
+    /// The part of [`init`](Self::init) and [`init_host`](Self::init_host) after the
+    /// journal mode: `synchronous = FULL` and the tables.
+    fn setup(mut conn: Connection, host: bool) -> Result<Self, StorageError> {
         // Per connection: not kept in the file.
         conn.pragma_update(None, "synchronous", "FULL")?;
-        migrate(&mut conn)?;
+        migrate(&mut conn, host)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
@@ -207,8 +273,10 @@ impl SqliteStorage {
 }
 
 /// Creates the tables, or brings an older database up to [`SCHEMA_VERSION`], in one
-/// transaction. A later version adds its step after the `< 1` one.
-fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
+/// transaction. A later version adds its step after the `< 1` one. On a connection the
+/// host opened (`host`), a database with no schema version and tables of its own is not
+/// a log and is refused, untouched.
+fn migrate(conn: &mut Connection, host: bool) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA_VERSION {
@@ -217,6 +285,13 @@ fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
             supported: SCHEMA_VERSION,
         }
         .into());
+    }
+    if host && found < 1 {
+        let tables: i64 =
+            tx.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        if tables > 0 {
+            return Err(SqliteError::NotALog.into());
+        }
     }
     if found < 1 {
         tx.execute_batch(
